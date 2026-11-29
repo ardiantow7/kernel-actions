@@ -1,0 +1,790 @@
+name: Build Kernel 4.4 SDM660
+
+# Workflow ini HANYA jalan manual lewat tombol "Run workflow" di halaman
+# Actions (workflow_dispatch). Tidak ada trigger "push", jadi commit baru
+# di repo ini maupun di repo kernel TIDAK memicu build otomatis.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: 'URL repositori source kernel yang akan di-build'
+        required: false
+        default: 'https://github.com/kucingoranye/android_kernel_xiaomi_sdm660_44'
+        type: string
+      kernel_branch:
+        description: 'Branch pada repositori source kernel di atas'
+        required: false
+        default: 'android-4.4-stable'
+        type: string
+      defconfig:
+        description: 'Defconfig yang dipakai'
+        required: false
+        default: 'lavender_defconfig'
+      toolchain:
+        description: 'Toolchain Clang yang dipakai'
+        required: false
+        default: 'zyc14'
+        type: choice
+        options:
+          - zyc14
+          - proton13
+          - aosp13
+          - neutron
+      lto_mode:
+        description: 'Mode LTO (thin/full/none)'
+        required: false
+        default: 'thin'
+        type: choice
+        options:
+          - thin
+          - full
+          - none
+      qti:
+        description: 'Aktifkan CONFIG_INPUT_QTI_HAPTICS'
+        required: false
+        default: false
+        type: boolean
+      newcam:
+        description: 'Aktifkan CONFIG_XIAOMI_NEW_CAMERA_BLOBS'
+        required: false
+        default: false
+        type: boolean
+      build_type:
+        description: 'Jenis build'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - bakasu
+          - kernelsu-next
+      ksu_manager:
+        description: 'KSU manager'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - multi_manager-bakasu
+      hook_detect:
+        description: 'Deteksi hook'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - ksun-for-bakasu
+      artifact_scope:
+        description: 'File tambahan yang diupload sebagai artifact (zip AnyKernel3 dan zip .config selalu diupload)'
+        required: false
+        default: 'ringkas'
+        type: choice
+        options:
+          - ringkas
+          - lengkap
+      kbuild_build_host:
+        description: 'Custom user@host (atau host saja), kosongkan untuk pakai default "builder@ardiantowb"'
+        required: false
+        type: string
+        default: ''
+      build_timezone:
+        description: 'Timezone (IANA) untuk timestamp build, misal Asia/Jakarta'
+        required: false
+        type: string
+        default: 'UTC'
+      kbuild_build_timestamp:
+        description: 'Custom KBUILD_BUILD_TIMESTAMP, kosongkan untuk pakai waktu build asli sesuai timezone di atas'
+        required: false
+        type: string
+        default: ''
+
+env:
+  KERNEL_DIR: ${{ github.workspace }}/kernel
+  # TC_DIR sama untuk keempat pilihan toolchain - hanya salah satu yang
+  # benar-benar diisi tergantung pilihan "toolchain" di atas.
+  TC_DIR: ${{ github.workspace }}/toolchain/clang
+  OUT_DIR: ${{ github.workspace }}/kernel/out
+
+  ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3
+
+  # Sumber file patch KSU (multi-manager.patch, ksun-hook-detect.patch) -
+  # diunduh langsung dari repo ini (raw URL).
+  PATCH_RAW_URL: https://raw.githubusercontent.com/ardiantow7/patch/main
+
+  # --- Sumber tiap toolchain ---
+  # zyc14    -> ZyC Clang 14.0.6 (build 20260619) - default
+  ZYC_CLANG_URL: https://github.com/ZyCromerZ/Clang/releases/download/14.0.6-20260619-release/Clang-14.0.6-20260619.tar.gz
+  # proton13 -> Proton Clang (kdrag0n), rilis terakhir = Clang 13.0.0 (20210522).
+  #             Repo ini sudah tidak diupdate lagi sejak 2021, jadi clone branch
+  #             main = otomatis dapat versi Clang 13 tsb.
+  PROTON_CLANG_REPO: https://github.com/kdrag0n/proton-clang
+  # aosp13   -> AOSP Clang r433403 (Clang 13.0.2). Di-pin ke commit hash
+  #             spesifik (bukan refs/heads/main) karena Google rutin
+  #             menghapus direktori clang lama dari HEAD branch main -
+  #             pinning ke commit membuat link ini permanen, tidak akan
+  #             basi lagi walau main terus "dibersihkan" ke depannya.
+  AOSP_CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+  AOSP_CLANG_TAG: r433403
+  AOSP_CLANG_REF: f8d88753369cf620ad22e23ef1d77fac27f90c8c
+  # neutron  -> Neutron Clang, di-sync ke build TERBARU tiap kali workflow
+  #             jalan lewat AntMan (Neutron rilis build baru tiap Sabtu).
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350  # batas runner free 6 jam, beri margin
+
+    steps:
+      # ------------------------------------------------------------------
+      # 1. CLONE SUMBER KERNEL
+      #    Workflow ini terpisah dari repo kernel (ditaruh di repo build
+      #    khusus), jadi repo & branch kernel dipilih lewat input
+      #    kernel_repo/kernel_branch saat "Run workflow" - bukan otomatis
+      #    checkout repo tempat workflow ini berada.
+      # ------------------------------------------------------------------
+      - name: Clone sumber kernel
+        run: |
+          git clone --recursive --depth=1 -j "$(nproc)" \
+            --branch "${{ github.event.inputs.kernel_branch || 'android-4.4-stable' }}" \
+            "${{ github.event.inputs.kernel_repo || 'https://github.com/kucingoranye/android_kernel_xiaomi_sdm660_44' }}" \
+            "${{ env.KERNEL_DIR }}"
+
+      # ------------------------------------------------------------------
+      # 2. CEK SISA DISK
+      # ------------------------------------------------------------------
+      - name: Cek sisa disk
+        run: df -h /
+
+      # ------------------------------------------------------------------
+      # 3. SWAP TAMBAHAN (selalu aktif, ukuran menyesuaikan mode LTO)
+      # ------------------------------------------------------------------
+      - name: Setup swap tambahan
+        run: |
+          LTO_MODE="${{ github.event.inputs.lto_mode || 'thin' }}"
+
+          if [ "$LTO_MODE" = "full" ]; then
+            SWAP_SIZE="8G"
+          else
+            SWAP_SIZE="4G"
+          fi
+
+          echo "Menambahkan swap ${SWAP_SIZE} (mode LTO: ${LTO_MODE})..."
+          sudo fallocate -l "$SWAP_SIZE" /swapfile_ci
+          sudo chmod 600 /swapfile_ci
+          sudo mkswap /swapfile_ci
+          sudo swapon /swapfile_ci
+          free -h
+
+      # ------------------------------------------------------------------
+      # 4. INSTALL DEPENDENCIES BUILD
+      #    git dibutuhkan juga untuk clone Proton Clang (opsi toolchain).
+      # ------------------------------------------------------------------
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex libssl-dev libelf-dev \
+            build-essential zip curl git python3 \
+            python-is-python3 ccache llvm lld \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      # ------------------------------------------------------------------
+      # 5. TENTUKAN VERSI TOOLCHAIN (dipakai sebagai cache key)
+      #    zyc14/proton13/aosp13 -> versi statis, cache tersimpan permanen
+      #    neutron                -> cache dirotasi tiap minggu (mengikuti
+      #                              jadwal rilis build baru Neutron tiap Sabtu)
+      #                              supaya tetap dapat build terbaru berkala.
+      # ------------------------------------------------------------------
+      - name: Tentukan versi toolchain
+        id: tcver
+        run: |
+          TOOLCHAIN="${{ github.event.inputs.toolchain || 'zyc14' }}"
+
+          case "$TOOLCHAIN" in
+            zyc14)
+              VER="14.0.6-20260619"
+              ;;
+            proton13)
+              VER="clang13-20210522"
+              ;;
+            aosp13)
+              VER="${AOSP_CLANG_TAG}"
+              ;;
+            neutron)
+              VER="week-$(date +'%G-W%V')"
+              ;;
+            *)
+              echo "Toolchain tidak dikenali: $TOOLCHAIN"
+              exit 1
+              ;;
+          esac
+
+          echo "toolchain=${TOOLCHAIN}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------
+      # 6. CACHE TOOLCHAIN CLANG
+      #    (supaya tidak download/clone ulang setiap run)
+      # ------------------------------------------------------------------
+      - name: Cache toolchain
+        id: cache-toolchain
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.TC_DIR }}
+          key: toolchain-${{ steps.tcver.outputs.toolchain }}-${{ steps.tcver.outputs.ver }}
+
+      - name: Download toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          TOOLCHAIN="${{ steps.tcver.outputs.toolchain }}"
+          mkdir -p "$TC_DIR"
+
+          case "$TOOLCHAIN" in
+            zyc14)
+              echo "Mengunduh ZyC Clang 14.0.6..."
+              curl -L --fail "$ZYC_CLANG_URL" -o /tmp/clang.tar.gz
+              tar -xzf /tmp/clang.tar.gz -C "$TC_DIR"
+              rm -f /tmp/clang.tar.gz
+              ;;
+            proton13)
+              echo "Mengkloning Proton Clang (Clang 13.0.0)..."
+              git clone --depth=1 "$PROTON_CLANG_REPO" "$TC_DIR"
+              ;;
+            aosp13)
+              echo "Mengunduh AOSP Clang ${AOSP_CLANG_TAG} (13.0.2)..."
+              curl -L --fail \
+                "${AOSP_CLANG_URL}/+archive/${AOSP_CLANG_REF}/clang-${AOSP_CLANG_TAG}.tar.gz" \
+                -o /tmp/clang.tar.gz
+              tar -xzf /tmp/clang.tar.gz -C "$TC_DIR"
+              rm -f /tmp/clang.tar.gz
+              ;;
+            neutron)
+              echo "Sinkronisasi Neutron Clang terbaru lewat AntMan..."
+              mkdir -p "$TC_DIR"
+              cd "$TC_DIR"
+              curl -LO "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman"
+              chmod +x antman
+              ./antman -S
+              ;;
+          esac
+
+      # ------------------------------------------------------------------
+      # 7. CACHE CCACHE (mempercepat rebuild berikutnya)
+      #    Key ikut membedakan toolchain, supaya objek cache dari clang
+      #    yang berbeda tidak tercampur.
+      # ------------------------------------------------------------------
+      - name: Cache ccache
+        uses: actions/cache@v5
+        with:
+          path: ~/.ccache
+          key: ccache-${{ steps.tcver.outputs.toolchain }}-${{ github.event.inputs.defconfig || 'lavender_defconfig' }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ steps.tcver.outputs.toolchain }}-${{ github.event.inputs.defconfig || 'lavender_defconfig' }}-
+
+      - name: Setup ccache
+        run: |
+          export CCACHE_DIR=~/.ccache
+          ccache -M 5G
+          ccache -z
+
+      # ------------------------------------------------------------------
+      # 8. SETUP TOOLCHAIN ENV
+      # ------------------------------------------------------------------
+      - name: Setup toolchain PATH
+        run: echo "$TC_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain info
+        run: |
+          which clang
+          clang --version
+
+      # ------------------------------------------------------------------
+      # 8.5. SIAPKAN ANYKERNEL3
+      # ------------------------------------------------------------------
+      - name: Siapkan AnyKernel3
+        run: |
+          # Selalu pakai branch "master" AnyKernel3 (osm0sis/AnyKernel3).
+          git clone --recursive --depth=1 --branch master \
+            "${{ env.ANYKERNEL_REPO }}" AnyKernel3
+
+          rm -f AnyKernel3/anykernel.sh
+          cat << 'EOF' > AnyKernel3/anykernel.sh
+          properties() { '
+          kernel.string=Welcome to Knight kernel
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          '; }
+
+          BLOCK=auto;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          if [ -f tools/banner.txt ]; then
+            while IFS= read -r bannerline || [ -n "$bannerline" ]; do
+              ui_print "$bannerline";
+            done < tools/banner.txt;
+          fi;
+
+          split_boot;
+          flash_boot;
+          EOF
+
+          mkdir -p AnyKernel3/tools
+          cat << 'EOF' > AnyKernel3/tools/banner.txt
+           
+                        /\  /\  /\  /\  /\              
+                        <>  <>  <>  <>  <>              
+                        ==================              
+           
+                    Knight kernel 4.4 installation         
+                    by @ardiantowb on telegram          
+           
+             Thanks to @user_why_red (telegram) for source
+              and everyone who supported, tested, and used my kernel
+           
+                              ______                    
+                             /      \                   
+                            /        \                  
+                            |        |                  
+                             \      /                   
+                              \    /                    
+                               \  /                     
+                                \/                      
+           
+            "Ironclad stability, valiant performance"   
+                          Knight Kernel                 
+          EOF
+
+      # ------------------------------------------------------------------
+      # 8.6. INTEGRASI KSU (opsional, hanya jika build_type bukan default)
+      #      Urutan mengikuti menu:
+      #        setup KSU (sesuai jenis build) -> KSU manager -> deteksi hook
+      #        -> (lanjut ke step Build kernel)
+      #      Jenis build yang tersedia:
+      #        bakasu        -> setup.sh BakaSU
+      #        kernelsu-next -> setup.sh KernelSU-Next (legacy)
+      #      Jika build_type = default, step ini dilewati total dan
+      #      kernel dibuild apa adanya sesuai konfigurasi kernel.
+      #      File .patch (multi-manager, ksun-hook-detect) diunduh dari
+      #      $PATCH_RAW_URL, hanya yang dipilih di menu. Patch dijalankan
+      #      dari root source kernel (-p1) setelah setup KSU membuat folder
+      #      KernelSU/ (atau KernelSU-Next/).
+      #      Output step ini ikut dicatat ke build.log supaya log tetap
+      #      ter-upload walaupun step ini yang gagal.
+      # ------------------------------------------------------------------
+      - name: Integrasi KSU
+        if: ${{ (github.event.inputs.build_type || 'default') != 'default' }}
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          PATCH_DIR="${{ runner.temp }}/ksu-patches"
+          BUILD_TYPE="${{ github.event.inputs.build_type || 'default' }}"
+          KSU_MANAGER="${{ github.event.inputs.ksu_manager || 'default' }}"
+          HOOK_DETECT="${{ github.event.inputs.hook_detect || 'default' }}"
+
+          mkdir -p "$PATCH_DIR"
+
+          {
+            echo "=== KSU | build_type=$BUILD_TYPE | ksu_manager=$KSU_MANAGER | hook_detect=$HOOK_DETECT ==="
+
+            # Terapkan 1 patch (idempotent). Argumen boleh berupa path
+            # relatif di repo patch (misal "ksun/kbuild-ksun.patch"):
+            #   - sudah diterapkan -> lewati
+            #   - bisa diterapkan  -> terapkan
+            #   - selain itu       -> konflik, gagalkan build
+            apply_patch() {
+              local name="$1"
+              local file="$PATCH_DIR/${name//\//_}"
+              echo "Mengunduh patch: $PATCH_RAW_URL/$name"
+              if ! curl -fLSs "$PATCH_RAW_URL/$name" -o "$file"; then
+                echo "::error::Gagal mengunduh patch $name dari $PATCH_RAW_URL (pastikan file ada di repo patch)"
+                exit 1
+              fi
+              if patch -p1 -R --dry-run -s -f < "$file" >/dev/null 2>&1; then
+                echo "Sudah diterapkan, lewati: $name"
+                return 0
+              fi
+              if patch -p1 --dry-run -s -f < "$file" >/dev/null 2>&1; then
+                patch -p1 -s -f < "$file"
+                echo "Berhasil diterapkan: $name"
+                return 0
+              fi
+              echo "::error::Patch tidak bisa diterapkan (konflik / source berubah): $name"
+              patch -p1 --dry-run -f < "$file" || true
+              exit 1
+            }
+
+            # 0) Setup KSU (dijalankan sebelum build, sebelum patch apa pun)
+            case "$BUILD_TYPE" in
+              bakasu)
+                echo "--- Setup BakaSU ---"
+                curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash
+                ;;
+              kernelsu-next)
+                echo "--- Setup KernelSU-Next ---"
+                curl -fLSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+                ;;
+              *) echo "::error::Jenis build tidak dikenali: $BUILD_TYPE"; exit 1 ;;
+            esac
+
+            # Nama folder hasil setup berbeda per jenis build: KernelSU-Next
+            # membuat "KernelSU-Next/", sedangkan BakaSU membuat "KernelSU/".
+            case "$BUILD_TYPE" in
+              kernelsu-next) KSU_DIR="KernelSU-Next" ;;
+              *)             KSU_DIR="KernelSU" ;;
+            esac
+
+            if [ ! -d "$KSU_DIR" ]; then
+              echo "::error::Folder $KSU_DIR tidak ada setelah setup ($BUILD_TYPE) - patch tidak bisa diterapkan"
+              echo "Folder di root source kernel:"
+              ls -d -- */ 2>/dev/null || true
+              exit 1
+            fi
+            echo "Folder KSU terdeteksi: $KSU_DIR"
+
+            # a) KSU manager
+            case "$KSU_MANAGER" in
+              default)              echo "KSU manager: default (tidak ada yang diubah)" ;;
+              multi_manager-bakasu) echo "KSU manager: multi manager (BakaSU)"; apply_patch multi-manager.patch ;;
+              *) echo "::error::KSU manager tidak dikenali: $KSU_MANAGER"; exit 1 ;;
+            esac
+
+            # b) Deteksi hook
+            case "$HOOK_DETECT" in
+              default)         echo "Deteksi hook: default (tidak ada yang diubah)" ;;
+              ksun-for-bakasu) echo "Deteksi hook: KSUN for BakaSU"; apply_patch ksun-hook-detect.patch ;;
+              *) echo "::error::Deteksi hook tidak dikenali: $HOOK_DETECT"; exit 1 ;;
+            esac
+
+            echo "Integrasi KSU selesai - lanjut ke build kernel"
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
+      # 8.7. SIAPKAN NAMA ARTIFACT
+      #      Format: kernel-4.4-{toolchain}-{branch}-{run_number}-{tanggal}
+      #      Contoh: kernel-4.4-zyc14-android-4.4-stable-7-22062026
+      #      Slash di nama branch (mis. release/v1) diganti jadi "-" karena
+      #      nama artifact tidak boleh mengandung "/".
+      #      Ditaruh sebelum step Build & pakai always() supaya nama ini
+      #      tetap tersedia walau build/verify gagal di tengah jalan.
+      # ------------------------------------------------------------------
+      - name: Siapkan nama artifact
+        id: meta
+        if: always()
+        run: |
+          BRANCH_NAME="${{ github.event.inputs.kernel_branch || 'android-4.4-stable' }}"
+          BRANCH_SAFE="${BRANCH_NAME//\//-}"
+          TANGGAL=$(date +'%d%m%Y')
+          TOOLCHAIN="${{ steps.tcver.outputs.toolchain || 'zyc14' }}"
+          echo "artifact_name=kernel-4.4-${TOOLCHAIN}-${BRANCH_SAFE}-${{ github.run_number }}-${TANGGAL}" >> "$GITHUB_OUTPUT"
+          # Nama zip .config (dan nama file di dalamnya): config-{nomor build}-{nama branch}-4.4
+          echo "config_name=config-${{ github.run_number }}-${BRANCH_SAFE}-4.4" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------
+      # 9. BUILD KERNEL (dengan timer)
+      #    CROSS_COMPILE/CROSS_COMPILE_ARM32/CLANG_TRIPLE/LDFLAGS mengikuti
+      #    pola yang sudah terbukti jalan di script lokal newbuild44-*.sh -
+      #    sama untuk keempat toolchain (semuanya pakai GNU binutils dari
+      #    apt sebagai pelengkap llvm tools).
+      # ------------------------------------------------------------------
+      - name: Build kernel
+        id: build
+        run: |
+          START_TIME=$(date +%s)
+
+          cd "$KERNEL_DIR"
+          mkdir -p "$OUT_DIR"
+
+          DEFCONFIG="${{ github.event.inputs.defconfig || 'lavender_defconfig' }}"
+          LTO_MODE="${{ github.event.inputs.lto_mode || 'thin' }}"
+          TOOLCHAIN="${{ steps.tcver.outputs.toolchain }}"
+          BUILD_TYPE="${{ github.event.inputs.build_type || 'default' }}"
+
+          # --- Host & timestamp build (custom, default timezone UTC) ---
+          BUILD_TZ="${{ github.event.inputs.build_timezone || 'UTC' }}"
+          CUSTOM_HOST="${{ github.event.inputs.kbuild_build_host }}"
+          CUSTOM_TIMESTAMP="${{ github.event.inputs.kbuild_build_timestamp }}"
+
+          # Default: builder@ardiantowb. Input boleh diisi "host" saja (user
+          # tetap "builder") atau lengkap "user@host" untuk override keduanya.
+          if [ -z "$CUSTOM_HOST" ]; then
+            BUILD_USER="builder"
+            BUILD_HOST="ardiantowb"
+          elif [[ "$CUSTOM_HOST" == *"@"* ]]; then
+            BUILD_USER="${CUSTOM_HOST%%@*}"
+            BUILD_HOST="${CUSTOM_HOST#*@}"
+          else
+            BUILD_USER="builder"
+            BUILD_HOST="$CUSTOM_HOST"
+          fi
+
+          if [ -n "$CUSTOM_TIMESTAMP" ]; then
+            BUILD_TIMESTAMP="$CUSTOM_TIMESTAMP"
+          else
+            BUILD_TIMESTAMP="$(TZ="$BUILD_TZ" date '+%a %B %d %H:%M:%S %Z %Y')"
+          fi
+
+          CUSTOM_CFLAGS="-march=armv8-a -mno-outline"
+
+          TOOLCHAIN_ARGS=(
+            ARCH=arm64
+            CC="ccache clang"
+            HOSTCC="ccache clang"
+            HOSTCXX="ccache clang++"
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            READELF=llvm-readelf
+            OBJSIZE=llvm-size
+            LLVM=1
+            LLVM_IAS=1
+            KBUILD_BUILD_USER="$BUILD_USER"
+            KBUILD_BUILD_HOST="$BUILD_HOST"
+            KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
+            LDFLAGS="-m aarch64elf"
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            # -fuse-ld=lld untuk host tool (fixdep dkk): beberapa toolchain
+            # (Proton/AOSP Clang, keduanya dari 2021) membawa ld lama yang
+            # belum kenal section .relr.dyn di glibc runner Ubuntu sekarang -
+            # ld.lld jauh lebih baru dan aman dipakai untuk build host.
+            HOSTCFLAGS="-fuse-ld=lld"
+            HOSTLDFLAGS="-fuse-ld=lld"
+            KCFLAGS="$CUSTOM_CFLAGS"
+          )
+
+          if [ "$LTO_MODE" != "none" ]; then
+            TOOLCHAIN_ARGS+=(LTO="$LTO_MODE")
+          fi
+
+          echo "=== Defconfig: $DEFCONFIG | LTO: $LTO_MODE | Toolchain: $TOOLCHAIN | Host: ${BUILD_USER}@${BUILD_HOST} | Timestamp: ${BUILD_TIMESTAMP} ==="
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+
+          # tee -a (bukan tee): log step "Integrasi KSU" sudah ditulis ke
+          # build.log sebelum step ini, jangan sampai tertimpa.
+          make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" "$DEFCONFIG" 2>&1 | tee -a "$LOG_FILE"
+
+          # --- Opsi tambahan (qti / newcam) ---
+          # Diterapkan ke .config hasil defconfig lewat scripts/config (bukan
+          # sed manual ke file defconfig), lalu olddefconfig supaya symbol
+          # Kconfig yang bergantung padanya tetap konsisten/tidak nyangkut
+          # prompt interaktif.
+          QTI_HAPTICS="${{ github.event.inputs.qti || 'false' }}"
+          NEW_CAMERA="${{ github.event.inputs.newcam || 'false' }}"
+          EXTRA_OPTS=""
+
+          if [ "$QTI_HAPTICS" = "true" ]; then
+            echo "Mengaktifkan CONFIG_INPUT_QTI_HAPTICS..."
+            bash scripts/config --file "$OUT_DIR/.config" -e CONFIG_INPUT_QTI_HAPTICS
+            EXTRA_OPTS="${EXTRA_OPTS}qti "
+          fi
+
+          if [ "$NEW_CAMERA" = "true" ]; then
+            echo "Mengaktifkan CONFIG_XIAOMI_NEW_CAMERA_BLOBS..."
+            bash scripts/config --file "$OUT_DIR/.config" -e CONFIG_XIAOMI_NEW_CAMERA_BLOBS
+            EXTRA_OPTS="${EXTRA_OPTS}newcam "
+          fi
+
+          if [ -n "$EXTRA_OPTS" ]; then
+            make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" olddefconfig 2>&1 | tee -a "$LOG_FILE"
+          fi
+
+          # --- Cek KSU di .config ---
+          # Hanya peringatan (build tetap lanjut): kalau KSU dipilih tetapi
+          # CONFIG_KSU tidak =y, kernel jadi tanpa KSU walau setup berhasil.
+          if [ "$BUILD_TYPE" != "default" ] && ! grep -q '^CONFIG_KSU=y' "$OUT_DIR/.config"; then
+            echo "::warning::KSU dipilih ($BUILD_TYPE) tetapi CONFIG_KSU bukan =y di .config" | tee -a "$LOG_FILE"
+          fi
+
+          make -j"$(nproc --all)" O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
+          BUILD_EXIT=${PIPESTATUS[0]}
+
+          ccache -s | tee -a "$LOG_FILE"
+
+          END_TIME=$(date +%s)
+          DURATION=$((END_TIME - START_TIME))
+          MIN=$((DURATION / 60))
+          SEC=$((DURATION % 60))
+
+          echo "-----------------------------------------------------"
+          echo "Waktu total kompilasi: ${MIN} menit ${SEC} detik"
+          echo "-----------------------------------------------------"
+
+          # Simpan sebagai output step agar bisa dipakai di step summary/step lain
+          echo "duration_min=${MIN}" >> "$GITHUB_OUTPUT"
+          echo "duration_sec=${SEC}" >> "$GITHUB_OUTPUT"
+          echo "defconfig=${DEFCONFIG}" >> "$GITHUB_OUTPUT"
+          echo "lto_mode=${LTO_MODE}" >> "$GITHUB_OUTPUT"
+          echo "toolchain=${TOOLCHAIN}" >> "$GITHUB_OUTPUT"
+          echo "extra_opts=${EXTRA_OPTS:-tidak ada}" >> "$GITHUB_OUTPUT"
+          echo "build_host=${BUILD_USER}@${BUILD_HOST}" >> "$GITHUB_OUTPUT"
+          echo "build_timestamp=${BUILD_TIMESTAMP}" >> "$GITHUB_OUTPUT"
+
+          exit "$BUILD_EXIT"
+
+      # ------------------------------------------------------------------
+      # 10. CEK HASIL BUILD
+      #     Image.gz-dtb wajib ada karena itu yang dimasukkan ke AnyKernel3.
+      # ------------------------------------------------------------------
+      - name: Verify build output
+        run: |
+          BOOT_DIR="${{ env.OUT_DIR }}/arch/arm64/boot"
+
+          if [ -f "${BOOT_DIR}/Image.gz-dtb" ]; then
+            echo "BUILD BERHASIL - Image.gz-dtb ditemukan ($(du -h "${BOOT_DIR}/Image.gz-dtb" | cut -f1))"
+          elif [ -f "${BOOT_DIR}/Image.gz" ]; then
+            echo "::error::Image.gz ada tetapi Image.gz-dtb tidak terbentuk (cek CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE dan daftar dtb di defconfig)"
+            exit 1
+          else
+            echo "BUILD GAGAL - file Image.gz-dtb / Image.gz tidak ditemukan"
+            exit 1
+          fi
+
+      # ------------------------------------------------------------------
+      # 10.5. PAKET ANYKERNEL3
+      #       Build SDM660 4.4 menghasilkan Image.gz-dtb gabungan langsung
+      #       (bukan Image + dtb terpisah), jadi itu yang dipakai.
+      # ------------------------------------------------------------------
+      - name: Paket AnyKernel3
+        run: |
+          BOOT_DIR="${{ env.OUT_DIR }}/arch/arm64/boot"
+
+          cp -f "${BOOT_DIR}/Image.gz-dtb" ./AnyKernel3/
+          [ -f "${BOOT_DIR}/dtbo.img" ] && cp -f "${BOOT_DIR}/dtbo.img" ./AnyKernel3/
+
+          cd AnyKernel3/
+          zip -q -r "${{ github.workspace }}/${{ steps.meta.outputs.artifact_name }}.zip" *
+
+      # ------------------------------------------------------------------
+      # 10.6. PAKET .CONFIG
+      #       .config final (sesudah olddefconfig / opsi qti-newcam)
+      #       dibungkus zip terpisah. Selalu dibuat apa pun pilihan
+      #       artifact_scope-nya, dan tetap dibuat walau build gagal
+      #       atau workflow dibatalkan setelah tahap defconfig
+      #       (berguna untuk debugging) karena memakai if: always().
+      #       Zip tetap diperlukan: upload-artifact mengabaikan file
+      #       tersembunyi secara default, jadi .config tidak ikut
+      #       terupload lewat folder out lengkap.
+      # ------------------------------------------------------------------
+      - name: Paket .config
+        if: always()
+        run: |
+          CFG="${{ env.OUT_DIR }}/.config"
+          CFG_NAME="${{ steps.meta.outputs.config_name }}"
+          ZIP="${{ github.workspace }}/${CFG_NAME}.zip"
+
+          if [ -f "$CFG" ]; then
+            TMPD="$(mktemp -d)"
+            cp "$CFG" "$TMPD/$CFG_NAME"
+            ( cd "$TMPD" && zip -q "$ZIP" "$CFG_NAME" )
+            echo "Zip .config dibuat ($CFG_NAME): $(du -h "$ZIP" | cut -f1)"
+          else
+            echo "::warning::.config tidak ditemukan di ${{ env.OUT_DIR }}, zip .config dilewati"
+          fi
+
+      # ------------------------------------------------------------------
+      # 11. UPLOAD ARTIFACT
+      #     Zip AnyKernel3 (siap flash) dan zip .config SELALU diupload
+      #     apa pun pilihan artifact_scope-nya.
+      #     "ringkas"  -> tambahan folder boot mentah (Image, Image.gz,
+      #                   Image.gz-dtb, dan folder dts/.../*.dtb di dalamnya)
+      #     "lengkap"  -> tambahan seluruh isi out/ seperti hasil build local
+      #                   (vmlinux, System.map, semua .o, dll). Bisa beberapa
+      #                   GB & lebih lama diupload. Folder boot mentah sudah
+      #                   ikut terangkut di dalam folder out/ ini juga.
+      # ------------------------------------------------------------------
+      - name: Upload AnyKernel3 (siap flash)
+        uses: actions/upload-artifact@v7
+        with:
+          # archive: false = file .zip diupload langsung, tidak dibungkus
+          # zip lagi. Nama artifact otomatis = nama file (input "name"
+          # diabaikan oleh action).
+          path: ${{ github.workspace }}/${{ steps.meta.outputs.artifact_name }}.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload .config (zip terpisah)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          # Sama seperti zip AnyKernel3: archive false = zip diupload
+          # langsung, nama artifact = nama file (config-...-4.4.zip).
+          path: ${{ github.workspace }}/${{ steps.meta.outputs.config_name }}.zip
+          archive: false
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload kernel image (ringkas - folder boot)
+        if: ${{ (github.event.inputs.artifact_scope || 'ringkas') == 'ringkas' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}-boot
+          path: ${{ env.OUT_DIR }}/arch/arm64/boot
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload kernel build (lengkap, seluruh folder out / seperti build local)
+        if: ${{ github.event.inputs.artifact_scope == 'lengkap' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}-out
+          path: ${{ env.OUT_DIR }}
+          if-no-files-found: warn
+          retention-days: 7
+
+      # ------------------------------------------------------------------
+      # 11.5. UPLOAD LOG BUILD
+      #       Selalu jalan (always()) baik build sukses maupun gagal, supaya
+      #       log tetap bisa dicek kalau ada error.
+      # ------------------------------------------------------------------
+      - name: Upload log build
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}-log
+          path: ${{ github.workspace }}/build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      # ------------------------------------------------------------------
+      # 12. STEP SUMMARY
+      #     Tampilkan ringkasan build (waktu, defconfig, toolchain, LTO)
+      #     langsung di halaman run GitHub Actions
+      # ------------------------------------------------------------------
+      - name: Build summary
+        if: always()
+        run: |
+          {
+            echo "## Ringkasan Build Kernel 4.4"
+            echo ""
+            echo "| Item | Nilai |"
+            echo "|---|---|"
+            echo "| Kernel repo | \`${{ github.event.inputs.kernel_repo || 'https://github.com/kucingoranye/android_kernel_xiaomi_sdm660_44' }}\` |"
+            echo "| Kernel branch | \`${{ github.event.inputs.kernel_branch || 'android-4.4-stable' }}\` |"
+            echo "| Defconfig | \`${{ steps.build.outputs.defconfig }}\` |"
+            echo "| Toolchain | \`${{ steps.build.outputs.toolchain }}\` |"
+            echo "| Mode LTO | \`${{ steps.build.outputs.lto_mode }}\` |"
+            echo "| Opsi tambahan | \`${{ steps.build.outputs.extra_opts }}\` |"
+            echo "| Jenis build | \`${{ github.event.inputs.build_type || 'default' }}\` |"
+            echo "| KSU manager | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.ksu_manager || 'default')) || '-' }}\` |"
+            echo "| Deteksi hook | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.hook_detect || 'default')) || '-' }}\` |"
+            echo "| Build host | \`${{ steps.build.outputs.build_host }}\` |"
+            echo "| Build timestamp | \`${{ steps.build.outputs.build_timestamp }}\` |"
+            echo "| Waktu kompilasi | **${{ steps.build.outputs.duration_min }} menit ${{ steps.build.outputs.duration_sec }} detik** |"
+            echo "| Status | ${{ job.status }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
