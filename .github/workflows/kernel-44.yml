@@ -316,7 +316,7 @@ jobs:
           rm -f AnyKernel3/anykernel.sh
           cat << 'EOF' > AnyKernel3/anykernel.sh
           properties() { '
-          kernel.string=Welcome to Knight kernel
+          kernel.string=Kernel 4.4 by @ardiantowb
           do.devicecheck=0
           do.modules=0
           do.systemless=1
