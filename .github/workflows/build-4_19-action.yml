@@ -54,7 +54,7 @@ on:
           - tidak
           - iya
       artifact_scope:
-        description: 'File tambahan yang diupload sebagai artifact (zip AnyKernel3 selalu diupload)'
+        description: 'File tambahan yang diupload sebagai artifact (zip AnyKernel3 dan zip .config selalu diupload)'
         required: false
         default: 'ringkas'
         type: choice
@@ -286,9 +286,41 @@ jobs:
           clang --version
 
       # ------------------------------------------------------------------
+      # 7.45. TENTUKAN NAMA DEVICE DARI DEFCONFIG
+      #       Dipakai untuk teks kernel.string di anykernel.sh dan nama zip
+      #       .config. Aturan: ambil nama file defconfig tanpa folder, buang
+      #       akhiran "_defconfig", lalu ambil bagian sebelum tanda "-"
+      #       pertama. Contoh:
+      #         vendor/whyred-perf_defconfig    -> Whyred
+      #         vendor/lavender-perf_defconfig  -> Lavender
+      #       Pakai if: always() supaya outputnya tetap tersedia untuk step
+      #       "Siapkan nama artifact" walau ada step sebelumnya yang gagal.
+      # ------------------------------------------------------------------
+      - name: Tentukan nama device
+        id: device
+        if: always()
+        run: |
+          DEFCONFIG="${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}"
+
+          NAME="$(basename "$DEFCONFIG")"
+          NAME="${NAME%_defconfig}"
+          NAME="${NAME%%-*}"
+          NAME="$(printf '%s' "$NAME" | tr -cd 'A-Za-z0-9_')"
+          [ -n "$NAME" ] || NAME="device"
+
+          LOWER="${NAME,,}"
+          TITLE="${LOWER^}"
+
+          echo "Device dari defconfig '$DEFCONFIG': $TITLE"
+          echo "lower=${LOWER}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------
       # 7.5. SIAPKAN ANYKERNEL3
       # ------------------------------------------------------------------
       - name: Siapkan AnyKernel3
+        env:
+          DEVICE_TITLE: ${{ steps.device.outputs.title }}
         run: |
           # Selalu pakai branch "master" AnyKernel3 (osm0sis/AnyKernel3).
           git clone --recursive --depth=1 --branch master \
@@ -297,7 +329,7 @@ jobs:
           rm -f AnyKernel3/anykernel.sh
           cat << 'EOF' > AnyKernel3/anykernel.sh
           properties() { '
-          kernel.string=Welcome to Knight kernel
+          kernel.string=Welcome to San Kernel 4.19 for __DEVICE_TITLE__
           do.devicecheck=0
           do.modules=0
           do.systemless=1
@@ -312,41 +344,12 @@ jobs:
 
           . tools/ak3-core.sh;
 
-          if [ -f tools/banner.txt ]; then
-            while IFS= read -r bannerline || [ -n "$bannerline" ]; do
-              ui_print "$bannerline";
-            done < tools/banner.txt;
-          fi;
-
           split_boot;
           flash_boot;
           EOF
 
-          mkdir -p AnyKernel3/tools
-          cat << 'EOF' > AnyKernel3/tools/banner.txt
-           
-                        /\  /\  /\  /\  /\              
-                        <>  <>  <>  <>  <>              
-                        ==================              
-           
-                    Knight kernel installation           
-                    by @ardiantowb on telegram          
-           
-             Thanks to @user_why_red (telegram) for source
-              and everyone who supported, tested, and used my kernel
-           
-                              ______                    
-                             /      \                   
-                            /        \                  
-                            |        |                  
-                             \      /                   
-                              \    /                    
-                               \  /                     
-                                \/                      
-           
-            "Ironclad stability, valiant performance"   
-                          Knight Kernel                 
-          EOF
+          # Isi nama device (huruf pertama kapital) dari defconfig yang dipilih
+          sed -i "s|__DEVICE_TITLE__|${DEVICE_TITLE}|" AnyKernel3/anykernel.sh
 
       # ------------------------------------------------------------------
       # 7.55. INTEGRASI KSU (opsional, hanya jika build_type bukan default)
@@ -472,6 +475,9 @@ jobs:
           BRANCH_SAFE="${BRANCH_NAME//\//-}"
           TANGGAL=$(date +'%d%m%Y')
           echo "artifact_name=kernel-4.19-${BRANCH_SAFE}-${{ github.run_number }}-${TANGGAL}" >> "$GITHUB_OUTPUT"
+          # Nama zip .config (dan nama file di dalamnya):
+          # config-{nomor build}-{nama branch}-{device dari defconfig}
+          echo "config_name=config-${{ github.run_number }}-${BRANCH_SAFE}-${{ steps.device.outputs.lower }}" >> "$GITHUB_OUTPUT"
 
       # ------------------------------------------------------------------
       # 8. BUILD KERNEL (dengan timer)
@@ -636,9 +642,40 @@ jobs:
           zip -q -r "${{ github.workspace }}/${{ steps.meta.outputs.artifact_name }}.zip" *
 
       # ------------------------------------------------------------------
+      # 9.6. PAKET .CONFIG
+      #      .config final (hasil defconfig yang dipilih + config KSU/NoMount
+      #      kalau aktif) dibungkus zip terpisah. Selalu dibuat apa pun
+      #      pilihan artifact_scope-nya, dan tetap dibuat walau build gagal
+      #      (berguna untuk debugging), juga kalau workflow dibatalkan
+      #      (Cancel) setelah kompilasi dimulai, karena step ini memakai
+      #      if: always() dan .config sudah ada sejak tahap defconfig di
+      #      step "Build kernel".
+      #      Zip dan file di dalamnya dinamai config-{nomor build}-
+      #      {nama branch}-{device} (file di dalam zip tidak tersembunyi
+      #      seperti .config). Zip tetap diperlukan: upload-artifact
+      #      mengabaikan file tersembunyi secara default, jadi .config
+      #      tidak ikut terupload lewat folder out lengkap.
+      # ------------------------------------------------------------------
+      - name: Paket .config
+        if: always()
+        run: |
+          CFG="${{ env.OUT_DIR }}/.config"
+          CFG_NAME="${{ steps.meta.outputs.config_name }}"
+          ZIP="${{ github.workspace }}/${CFG_NAME}.zip"
+
+          if [ -f "$CFG" ]; then
+            TMPD="$(mktemp -d)"
+            cp "$CFG" "$TMPD/$CFG_NAME"
+            ( cd "$TMPD" && zip -q "$ZIP" "$CFG_NAME" )
+            echo "Zip .config dibuat ($CFG_NAME): $(du -h "$ZIP" | cut -f1)"
+          else
+            echo "::warning::.config tidak ditemukan di ${{ env.OUT_DIR }}, zip .config dilewati"
+          fi
+
+      # ------------------------------------------------------------------
       # 10. UPLOAD ARTIFACT
-      #     Zip AnyKernel3 (siap flash) SELALU diupload apa pun pilihan
-      #     artifact_scope-nya.
+      #     Zip AnyKernel3 (siap flash, berisi Image.gz-dtb) dan zip
+      #     .config SELALU diupload apa pun pilihan artifact_scope-nya.
       #     "ringkas"  -> tambahan folder boot mentah (Image, Image.gz,
       #                   Image.gz-dtb, dan folder dts/.../*.dtb di dalamnya)
       #     "lengkap"  -> tambahan seluruh isi out/ seperti hasil build local
@@ -652,6 +689,18 @@ jobs:
           name: ${{ steps.meta.outputs.artifact_name }}
           path: ${{ github.workspace }}/${{ steps.meta.outputs.artifact_name }}.zip
           if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload .config (zip terpisah)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          # archive: false = file .zip diupload langsung, tidak dibungkus
+          # zip lagi. Nama artifact otomatis = nama file
+          # (config-...-{device}.zip, input "name" diabaikan oleh action).
+          path: ${{ github.workspace }}/${{ steps.meta.outputs.config_name }}.zip
+          archive: false
+          if-no-files-found: warn
           retention-days: 14
 
       - name: Upload kernel image (ringkas - folder boot)
