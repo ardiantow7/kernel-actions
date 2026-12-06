@@ -394,7 +394,7 @@ jobs:
 
             KSU_CONFIGS=(
               "CONFIG_KSU=y"
-              "CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y"
+              "CONFIG_KSU_TAMPER_SYSCALL_TABLE=y"
             )
 
             echo "--- Config KSU -> $DEFCONFIG_FILE ---"
@@ -599,7 +599,7 @@ jobs:
           # atau dependensinya tidak terpenuhi. Hanya peringatan (build lanjut).
           CFG="$OUT_DIR/.config"
           if [ "${{ github.event.inputs.build_type || 'default' }}" != "default" ]; then
-            for sym in CONFIG_KSU CONFIG_KSU_HACK_ARM64_BRANCH_LINK; do
+            for sym in CONFIG_KSU CONFIG_KSU_TAMPER_SYSCALL_TABLE; do
               if ! grep -q "^${sym}=y" "$CFG"; then
                 echo "::warning::Jenis build '${{ github.event.inputs.build_type || 'default' }}' dipilih tetapi ${sym} bukan =y di .config (simbol tidak ada di Kconfig atau dependensi tidak terpenuhi)" | tee -a "$LOG_FILE"
               fi
