@@ -418,7 +418,28 @@ jobs:
             case "$BUILD_TYPE" in
               sukisu)
                 echo "--- Setup SukiSU ---"
-                curl -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" | bash -s builtin
+                CLONE_OK=0
+                for attempt in 1 2 3; do
+                  rm -rf KernelSU
+                  if GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=30 \
+                    git clone --depth=1 --branch builtin \
+                    "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git" KernelSU; then
+                    CLONE_OK=1
+                    break
+                  fi
+                  echo "Clone SukiSU percobaan ke-${attempt} lambat/gagal, mengulang..."
+                  sleep 3
+                done
+
+                if [ "$CLONE_OK" -ne 1 ]; then
+                  echo "::error::Gagal mengkloning SukiSU setelah 3 percobaan (server timeout)"
+                  exit 1
+                fi
+
+                curl -fLSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" -o /tmp/sukisu_setup.sh
+                sed -i 's/git clone /git clone --depth=1 /g' /tmp/sukisu_setup.sh
+                bash /tmp/sukisu_setup.sh builtin
+                rm -f /tmp/sukisu_setup.sh
                 ;;
               *) echo "::error::Jenis build tidak dikenali: $BUILD_TYPE"; exit 1 ;;
             esac
