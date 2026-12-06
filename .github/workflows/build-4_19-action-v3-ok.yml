@@ -1,4 +1,4 @@
-name: v3 Build Kernel 4.19 SDM660
+name: v4 Build Kernel 4.19 SDM660
 
 on:
   workflow_dispatch:
