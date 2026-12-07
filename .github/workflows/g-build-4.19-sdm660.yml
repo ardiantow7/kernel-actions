@@ -867,12 +867,20 @@ jobs:
             # Buat dulu secara eksplisit supaya tidak "file not found".
             echo "=== Siapkan header generated (flask.h, av_permissions.h, compile.h) ===" | tee -a "$LOG_FILE"
 
+            # 1) Jalankan make dulu: ini membangun tool host genheaders
+            #    (scripts/selinux/genheaders) dan menghasilkan compile.h.
+            make -j"$(nproc --all)" O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" init/version.o 2>&1 | tee -a "$LOG_FILE"
+
+            # 2) Baru jalankan genheaders (harus SETELAH tool-nya ter-build).
+            GENHEADERS="$OUT_DIR/scripts/selinux/genheaders/genheaders"
+            if [ ! -x "$GENHEADERS" ]; then
+              echo "::error::genheaders belum ter-build: $GENHEADERS" | tee -a "$LOG_FILE"
+              exit 1
+            fi
             mkdir -p "$OUT_DIR/security/selinux"
-            "$OUT_DIR/scripts/selinux/genheaders/genheaders" \
+            "$GENHEADERS" \
               "$OUT_DIR/security/selinux/flask.h" \
               "$OUT_DIR/security/selinux/av_permissions.h" 2>&1 | tee -a "$LOG_FILE"
-
-            make -j"$(nproc --all)" O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" init/version.o 2>&1 | tee -a "$LOG_FILE"
 
             for hdr in security/selinux/flask.h security/selinux/av_permissions.h include/generated/compile.h; do
               if [ ! -f "$OUT_DIR/$hdr" ]; then
