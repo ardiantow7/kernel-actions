@@ -1,0 +1,1049 @@
+name: Build Kernel 4.19 SDM660
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: 'URL repositori source kernel yang akan di-build'
+        required: false
+        default: 'https://github.com/kucingoranye/android_kernel_xiaomi_sdm660_419'
+        type: string
+      kernel_branch:
+        description: 'Branch pada repositori source kernel di atas'
+        required: false
+        default: 'back'
+        type: string
+      defconfig:
+        description: 'Defconfig yang dipakai'
+        required: false
+        default: 'vendor/whyred-perf_defconfig'
+      toolchain:
+        description: 'Toolchain Clang yang dipakai'
+        required: false
+        default: 'aosp17'
+        type: choice
+        options:
+          - proton13
+          - aosp20
+          - aosp17
+          - zyc14
+          - neutron
+      lto_mode:
+        description: 'Mode LTO (thin/full/none)'
+        required: false
+        default: 'thin'
+        type: choice
+        options:
+          - thin
+          - full
+          - none
+      build_type:
+        description: 'Jenis build'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - ksu-next
+          - bakasu
+      nomount:
+        description: 'NoMount'
+        required: false
+        default: 'tidak'
+        type: choice
+        options:
+          - tidak
+          - iya
+      artifact_scope:
+        description: 'File tambahan yang diupload sebagai artifact (zip AnyKernel3 dan zip .config selalu diupload)'
+        required: false
+        default: 'ringkas'
+        type: choice
+        options:
+          - ringkas
+          - lengkap
+      kbuild_build_host:
+        description: 'Custom user@host (atau host saja), kosongkan untuk pakai default "builder@ardiantowb"'
+        required: false
+        type: string
+        default: ''
+      build_timezone:
+        description: 'Timezone (IANA) untuk timestamp build, misal Asia/Jakarta'
+        required: false
+        default: 'UTC'
+      kbuild_build_timestamp:
+        description: 'Custom KBUILD_BUILD_TIMESTAMP, kosongkan untuk pakai waktu build asli sesuai timezone di atas'
+        required: false
+        type: string
+        default: ''
+
+env:
+  KERNEL_DIR: ${{ github.workspace }}/kernel
+  TC_DIR: ${{ github.workspace }}/toolchain/clang
+  OUT_DIR: ${{ github.workspace }}/kernel/out
+
+  ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3
+
+  # --- Sumber tiap toolchain ---
+  # proton13 -> Proton Clang (kdrag0n), rilis terakhir = Clang 13.0.0 (20210522)
+  PROTON_CLANG_REPO: https://github.com/kdrag0n/proton-clang
+  # aosp20   -> AOSP Clang r547379 (Clang 20.0.0, dipakai untuk rilis Android 16) - default
+  AOSP_CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+  AOSP_CLANG_TAG: r547379
+  # aosp17   -> AOSP Clang r487747c (Clang 17.0.2, dipakai untuk rilis Android U) -
+  #             default. MLGO (ML-guided register allocation) dimatikan lewat flag
+  #             "-mllvm -regalloc-enable-advisor=default" saat build (lihat step
+  #             "Build kernel"). Versi ini sudah dihapus dari branch "main" upstream,
+  #             jadi diambil dari commit lama yang masih menyimpannya.
+  AOSP_CLANG17_TAG: r487747c
+  AOSP_CLANG17_COMMIT: 7f17fbadc9ee07a636afb6083bf84c481a7cc2ab
+  # zyc14    -> ZyC Clang 14.0.6 (build 20260619)
+  ZYC_CLANG_URL: https://github.com/ZyCromerZ/Clang/releases/download/14.0.6-20260619-release/Clang-14.0.6-20260619.tar.gz
+  # neutron  -> Neutron Clang, rilis 06092026
+  NEUTRON_CLANG_URL: https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/06092026/neutron-clang-06092026.tar.zst
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350  # batas runner free 6 jam, beri margin
+
+    steps:
+      # ------------------------------------------------------------------
+      # 1. CLONE SUMBER KERNEL
+      #    Workflow ini terpisah dari repo kernel (ditaruh di repo build
+      #    khusus), jadi repo & branch kernel dipilih lewat input
+      #    kernel_repo/kernel_branch saat "Run workflow" - bukan lagi
+      #    otomatis checkout repo tempat workflow ini berada.
+      # ------------------------------------------------------------------
+      - name: Clone sumber kernel
+        run: |
+          git clone --recursive --depth=1 -j "$(nproc)" \
+            --branch "${{ github.event.inputs.kernel_branch || 'back' }}" \
+            "${{ github.event.inputs.kernel_repo || 'https://github.com/kucingoranye/android_kernel_xiaomi_sdm660_419' }}" \
+            "${{ env.KERNEL_DIR }}"
+
+      # ------------------------------------------------------------------
+      # 2. CEK SISA DISK
+      #    Kernel + toolchain + ccache bisa mendekati batas ~14GB disk
+      #    kosong di runner free. Tampilkan saja di log sebagai peringatan dini.
+      # ------------------------------------------------------------------
+      - name: Cek sisa disk
+        run: df -h /
+
+      # ------------------------------------------------------------------
+      # 3. SWAP TAMBAHAN (selalu aktif, ukuran menyesuaikan mode LTO)
+      #    Cara menonaktifkan swap KHUSUS untuk thin/none (full tetap pakai):
+      #    Tambahkan baris "if:" ini tepat di bawah "- name: Setup swap tambahan":
+      #        if: ${{ (github.event.inputs.lto_mode || 'thin') == 'full' }}
+      #
+      #    Cara menonaktifkan swap TOTAL untuk semua mode (termasuk full):
+      #    Beri tanda # di setiap baris pada step ini (dari "- name:" sampai "free -h").
+      # ------------------------------------------------------------------
+      - name: Setup swap tambahan
+        run: |
+          LTO_MODE="${{ github.event.inputs.lto_mode || 'thin' }}"
+
+          if [ "$LTO_MODE" = "full" ]; then
+            SWAP_SIZE="8G"
+          else
+            SWAP_SIZE="4G"
+          fi
+
+          echo "Menambahkan swap ${SWAP_SIZE} (mode LTO: ${LTO_MODE})..."
+          sudo fallocate -l "$SWAP_SIZE" /swapfile_ci
+          sudo chmod 600 /swapfile_ci
+          sudo mkswap /swapfile_ci
+          sudo swapon /swapfile_ci
+          free -h
+
+      # ------------------------------------------------------------------
+      # 4. INSTALL DEPENDENCIES BUILD
+      # ------------------------------------------------------------------
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex libssl-dev libelf-dev \
+            build-essential zip curl git python3 \
+            python-is-python3 ccache llvm lld zstd \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      # ------------------------------------------------------------------
+      # 4.5. TENTUKAN VERSI TOOLCHAIN (dipakai sebagai cache key)
+      # ------------------------------------------------------------------
+      - name: Tentukan versi toolchain
+        id: tcver
+        run: |
+          TOOLCHAIN="${{ github.event.inputs.toolchain || 'aosp17' }}"
+
+          case "$TOOLCHAIN" in
+            proton13)
+              VER="clang13-20210522"
+              ;;
+            aosp20)
+              VER="${AOSP_CLANG_TAG}"
+              ;;
+            aosp17)
+              VER="${AOSP_CLANG17_TAG}"
+              ;;
+            zyc14)
+              VER="14.0.6-20260619"
+              ;;
+            neutron)
+              VER="06092026"
+              ;;
+            *)
+              echo "Toolchain tidak dikenali: $TOOLCHAIN"
+              exit 1
+              ;;
+          esac
+
+          echo "toolchain=${TOOLCHAIN}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------
+      # 5. CACHE TOOLCHAIN CLANG
+      #    (supaya tidak download/clone ulang setiap run)
+      # ------------------------------------------------------------------
+      - name: Cache toolchain
+        id: cache-toolchain
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.TC_DIR }}
+          key: toolchain-${{ steps.tcver.outputs.toolchain }}-${{ steps.tcver.outputs.ver }}
+
+      - name: Download toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          TOOLCHAIN="${{ steps.tcver.outputs.toolchain }}"
+          mkdir -p "$TC_DIR"
+
+          case "$TOOLCHAIN" in
+            proton13)
+              echo "Mengkloning Proton Clang (Clang 13.0.0)..."
+              git clone --depth=1 "$PROTON_CLANG_REPO" "$TC_DIR"
+              ;;
+            aosp20)
+              echo "Mengunduh AOSP Clang ${AOSP_CLANG_TAG} (Clang 20.0.0)..."
+              curl -L --fail \
+                "${AOSP_CLANG_URL}/+archive/refs/heads/main/clang-${AOSP_CLANG_TAG}.tar.gz" \
+                -o /tmp/clang.tar.gz
+              tar -xzf /tmp/clang.tar.gz -C "$TC_DIR"
+              rm -f /tmp/clang.tar.gz
+              ;;
+            aosp17)
+              echo "Mengunduh AOSP Clang ${AOSP_CLANG17_TAG} (Clang 17.0.2, MLGO dimatikan saat build)..."
+              # Diambil dari commit lama (bukan "main") karena versi ini sudah
+              # dihapus dari branch main upstream.
+              curl -L --fail \
+                "${AOSP_CLANG_URL}/+archive/${AOSP_CLANG17_COMMIT}/clang-${AOSP_CLANG17_TAG}.tar.gz" \
+                -o /tmp/clang.tar.gz
+              tar -xzf /tmp/clang.tar.gz -C "$TC_DIR"
+              rm -f /tmp/clang.tar.gz
+              ;;
+            zyc14)
+              echo "Mengunduh ZyC Clang 14.0.6..."
+              curl -L --fail "$ZYC_CLANG_URL" -o /tmp/clang.tar.gz
+              tar -xzf /tmp/clang.tar.gz -C "$TC_DIR"
+              rm -f /tmp/clang.tar.gz
+              ;;
+            neutron)
+              echo "Mengunduh Neutron Clang..."
+              curl -L --fail "$NEUTRON_CLANG_URL" -o /tmp/clang.tar.zst
+              tar --zstd -xf /tmp/clang.tar.zst -C "$TC_DIR"
+              rm -f /tmp/clang.tar.zst
+              ;;
+          esac
+
+      # ------------------------------------------------------------------
+      # 6. CACHE CCACHE (mempercepat rebuild berikutnya)
+      #    Key ikut membedakan toolchain, supaya objek cache dari clang
+      #    yang berbeda tidak tercampur.
+      # ------------------------------------------------------------------
+      - name: Cache ccache
+        uses: actions/cache@v5
+        with:
+          path: ~/.ccache
+          key: ccache-sdm660419-${{ steps.tcver.outputs.toolchain }}-${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-sdm660419-${{ steps.tcver.outputs.toolchain }}-${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}-
+
+      - name: Setup ccache
+        run: |
+          export CCACHE_DIR=~/.ccache
+          ccache -M 5G
+          ccache -z
+
+      # ------------------------------------------------------------------
+      # 7. SETUP TOOLCHAIN ENV
+      # ------------------------------------------------------------------
+      - name: Setup toolchain PATH
+        run: echo "$TC_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain info
+        run: |
+          which clang
+          clang --version
+
+      # ------------------------------------------------------------------
+      # 7.45. TENTUKAN NAMA DEVICE DARI DEFCONFIG
+      #       Dipakai untuk teks kernel.string di anykernel.sh dan nama zip
+      #       .config. Aturan: ambil nama file defconfig tanpa folder, buang
+      #       akhiran "_defconfig", lalu ambil bagian sebelum tanda "-"
+      #       pertama. Contoh:
+      #         vendor/whyred-perf_defconfig    -> Whyred
+      #         vendor/lavender-perf_defconfig  -> Lavender
+      #       Pakai if: always() supaya outputnya tetap tersedia untuk step
+      #       "Siapkan nama artifact" walau ada step sebelumnya yang gagal.
+      # ------------------------------------------------------------------
+      - name: Tentukan nama device
+        id: device
+        if: always()
+        run: |
+          DEFCONFIG="${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}"
+
+          NAME="$(basename "$DEFCONFIG")"
+          NAME="${NAME%_defconfig}"
+          NAME="${NAME%%-*}"
+          NAME="$(printf '%s' "$NAME" | tr -cd 'A-Za-z0-9_')"
+          [ -n "$NAME" ] || NAME="device"
+
+          LOWER="${NAME,,}"
+          TITLE="${LOWER^}"
+
+          echo "Device dari defconfig '$DEFCONFIG': $TITLE"
+          echo "lower=${LOWER}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------
+      # 7.5. SIAPKAN ANYKERNEL3
+      # ------------------------------------------------------------------
+      - name: Siapkan AnyKernel3
+        env:
+          DEVICE_TITLE: ${{ steps.device.outputs.title }}
+        run: |
+          # Selalu pakai branch "master" AnyKernel3 (osm0sis/AnyKernel3).
+          git clone --recursive --depth=1 --branch master \
+            "${{ env.ANYKERNEL_REPO }}" AnyKernel3
+
+          rm -f AnyKernel3/anykernel.sh
+          cat << 'EOF' > AnyKernel3/anykernel.sh
+          properties() { '
+          kernel.string=Welcome to San Kernel 4.19 for __DEVICE_TITLE__
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          '; }
+
+          BLOCK=auto;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
+
+          # Isi nama device (huruf pertama kapital) dari defconfig yang dipilih
+          sed -i "s|__DEVICE_TITLE__|${DEVICE_TITLE}|" AnyKernel3/anykernel.sh
+
+      # ------------------------------------------------------------------
+      # 7.52. HELPER EDIT DEFCONFIG
+      #       Fungsi apply_defconfig_entries dipakai bersama oleh step LTO
+      #       dan step KSU di bawah, supaya logika edit defconfig cuma ada
+      #       di satu tempat. Disimpan sebagai file di $RUNNER_TEMP lalu
+      #       di-source oleh step yang membutuhkan.
+      #       Idempotent: sudah ada persis -> lewati; ada tapi nilainya beda
+      #       ("# ... is not set" / =n / =y) atau baris ganda -> diganti jadi
+      #       satu baris final; belum ada -> ditambahkan di akhir file.
+      # ------------------------------------------------------------------
+      - name: Siapkan helper defconfig
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/apply_defconfig.sh"
+          # Pemakaian: apply_defconfig_entries <file_defconfig> <entry>...
+          # entry berformat "CONFIG_X=y" atau "# CONFIG_X is not set"
+          apply_defconfig_entries() {
+            local file="$1"; shift
+            local entry sym n_all n_exact
+
+            # Pastikan file diakhiri newline supaya baris baru tidak menempel
+            if [ -n "$(tail -c1 "$file")" ]; then echo >> "$file"; fi
+
+            for entry in "$@"; do
+              if [[ "$entry" =~ ^#\ (CONFIG_[A-Za-z0-9_]+)\ is\ not\ set$ ]]; then
+                sym="${BASH_REMATCH[1]}"
+              else
+                sym="${entry%%=*}"
+              fi
+              n_all=$(grep -cE "^(# )?${sym}([= ]|$)" "$file" || true)
+              n_exact=$(grep -cxF "$entry" "$file" || true)
+              if [ "$n_all" -eq 0 ]; then
+                echo "$entry" >> "$file"
+                echo "Ditambahkan: $entry"
+              elif [ "$n_all" -eq 1 ] && [ "$n_exact" -eq 1 ]; then
+                echo "Sudah ada, lewati: $entry"
+              else
+                # nilainya beda, atau ada baris ganda/bentrok untuk simbol
+                # yang sama: hapus semuanya lalu tulis satu baris final
+                sed -i -E "/^(# )?${sym}([= ].*)?$/d" "$file"
+                echo "$entry" >> "$file"
+                echo "Nilai diubah: $entry"
+              fi
+            done
+          }
+          EOF
+
+      # ------------------------------------------------------------------
+      # 7.53. CONFIG LTO KE DEFCONFIG (selalu jalan, semua jenis build)
+      #       Mode LTO dari input "lto_mode" ditulis ke defconfig yang
+      #       DIPILIH di input "defconfig" (hanya file itu yang diubah),
+      #       mis. vendor/lavender-perf_defconfig -> file itu yang diedit.
+      #         thin -> LTO_CLANG + LTO_CLANG_THIN + THINLTO aktif
+      #         full -> LTO_CLANG + LTO_CLANG_FULL aktif, thin dimatikan
+      #         none -> semua simbol LTO dimatikan ("is not set"). Tidak
+      #                 menulis CONFIG_LTO_NONE=y karena simbol itu belum
+      #                 tentu ada di Kconfig 4.19; kalau memang ada sebagai
+      #                 pilihan (choice), kconfig otomatis jatuh ke default-nya
+      #                 (LTO_NONE) saat tidak ada pilihan lain yang aktif.
+      #       POLLY_CLANG dimatikan di ketiga mode.
+      #       Output step ini dicatat ke build.log.
+      # ------------------------------------------------------------------
+      - name: Terapkan config LTO ke defconfig
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          LTO_MODE="${{ github.event.inputs.lto_mode || 'thin' }}"
+          DEFCONFIG_NAME="${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}"
+          DEFCONFIG_FILE="arch/arm64/configs/${DEFCONFIG_NAME}"
+
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/apply_defconfig.sh"
+
+          {
+            echo "=== LTO | mode=$LTO_MODE ==="
+
+            if [ ! -f "$DEFCONFIG_FILE" ]; then
+              echo "::error::Defconfig tidak ditemukan: $DEFCONFIG_FILE (cek input defconfig)"
+              exit 1
+            fi
+
+            case "$LTO_MODE" in
+              thin)
+                LTO_CONFIGS=(
+                  "CONFIG_LTO=y"
+                  "CONFIG_LTO_CLANG=y"
+                  "CONFIG_LTO_CLANG_THIN=y"
+                  "CONFIG_THINLTO=y"
+                  "# CONFIG_LTO_CLANG_FULL is not set"
+                  "# CONFIG_POLLY_CLANG is not set"
+                )
+                ;;
+              full)
+                LTO_CONFIGS=(
+                  "CONFIG_LTO=y"
+                  "CONFIG_LTO_CLANG=y"
+                  "# CONFIG_LTO_CLANG_THIN is not set"
+                  "# CONFIG_THINLTO is not set"
+                  "CONFIG_LTO_CLANG_FULL=y"
+                  "# CONFIG_POLLY_CLANG is not set"
+                )
+                ;;
+              none)
+                LTO_CONFIGS=(
+                  "# CONFIG_LTO is not set"
+                  "# CONFIG_LTO_CLANG is not set"
+                  "# CONFIG_LTO_CLANG_THIN is not set"
+                  "# CONFIG_THINLTO is not set"
+                  "# CONFIG_LTO_CLANG_FULL is not set"
+                  "# CONFIG_POLLY_CLANG is not set"
+                )
+                ;;
+              *)
+                echo "::error::Mode LTO tidak dikenali: $LTO_MODE"
+                exit 1
+                ;;
+            esac
+
+            echo "--- Config LTO ($LTO_MODE) -> $DEFCONFIG_FILE ---"
+            apply_defconfig_entries "$DEFCONFIG_FILE" "${LTO_CONFIGS[@]}"
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
+      # 7.55. INTEGRASI KSU (opsional, hanya jika build_type bukan default)
+      #       Jenis build yang tersedia:
+      #         default  -> step ini dilewati total, kernel dibuild apa
+      #                     adanya sesuai konfigurasi source kernel.
+      #         ksu-next -> config : CONFIG_KSU=y
+      #                     patch  : ksun-hook/manual-hook-ksun-4.19.patch
+      #                     setup  : KernelSU-Next (branch "legacy"), repo
+      #                              di folder KernelSU-Next/
+      #         bakasu   -> config : CONFIG_KSU=y, CONFIG_KSU_MANUAL_HOOK=y
+      #                     patch  : bakasu-hook/manual-hook-bakasu-4.19.patch
+      #                              lalu bakasu-hook/static-symbol-bakasu-4.19.patch
+      #                              (urutan ini dipertahankan)
+      #                     setup  : BakaSU (tanpa argumen), repo di folder
+      #                              KernelSU/
+      #       Urutan kerja tiap jenis: (1) config ditambahkan ke defconfig
+      #       yang DIPILIH di input "defconfig" (hanya file itu yang diubah),
+      #       (2) patch diterapkan, (3) setup.sh dijalankan (membuat symlink
+      #       drivers/kernelsu + mengedit Makefile/Kconfig drivers),
+      #       (4) memastikan folder KSU benar-benar ada.
+      #       Semua patch diunduh dari repo kucingoranye/kernel_patches.
+      #       Output step ini ikut dicatat ke build.log supaya log tetap
+      #       ter-upload walaupun step ini yang gagal.
+      # ------------------------------------------------------------------
+      - name: Integrasi KSU
+        if: ${{ (github.event.inputs.build_type || 'default') != 'default' }}
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          BUILD_TYPE="${{ github.event.inputs.build_type || 'default' }}"
+          PATCH_BASE="https://raw.githubusercontent.com/kucingoranye/kernel_patches/main"
+
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/apply_defconfig.sh"
+
+          # Unduh lalu terapkan satu patch. Urutan cek: sudah terpasang ->
+          # lewati; bisa lewat git apply; kalau tidak, coba patch -p1; kalau
+          # semuanya gagal step berhenti dan alasan git apply ditampilkan.
+          apply_ksu_patch() {
+            local url="$1"
+            local name file
+            name="$(basename "$url")"
+            file="$RUNNER_TEMP/$name"
+
+            echo "--- Patch: $name ---"
+            curl -fLSs "$url" -o "$file"
+            echo "Patch terunduh: $(wc -l < "$file") baris"
+
+            if git apply --reverse --check "$file" 2>/dev/null; then
+              echo "Patch sudah terpasang di source, lewati"
+            elif git apply --check "$file" 2>/dev/null; then
+              git apply --whitespace=nowarn "$file"
+              echo "Patch diterapkan (git apply)"
+            elif patch -p1 --dry-run < "$file" > /dev/null 2>&1; then
+              patch -p1 --no-backup-if-mismatch < "$file"
+              echo "Patch diterapkan (patch -p1)"
+            else
+              echo "::error::Patch $name gagal diterapkan ke source kernel ini (cek branch/versi source)"
+              git apply --check "$file" || true
+              exit 1
+            fi
+          }
+
+          {
+            echo "=== KSU | build_type=$BUILD_TYPE ==="
+
+            # --- Config & patch per jenis build ---
+            # Daftar bisa ditambah/dikurangi di array KSU_CONFIGS / KSU_PATCHES.
+            case "$BUILD_TYPE" in
+              ksu-next)
+                KSU_CONFIGS=(
+                  "CONFIG_KSU=y"
+                )
+                KSU_PATCHES=(
+                  "$PATCH_BASE/ksun-hook/manual-hook-ksun-4.19.patch"
+                )
+                ;;
+              bakasu)
+                KSU_CONFIGS=(
+                  "CONFIG_KSU=y"
+                  "CONFIG_KSU_MANUAL_HOOK=y"
+                )
+                KSU_PATCHES=(
+                  "$PATCH_BASE/bakasu-hook/manual-hook-bakasu-4.19.patch"
+                  "$PATCH_BASE/bakasu-hook/static-symbol-bakasu-4.19.patch"
+                )
+                ;;
+              *)
+                echo "::error::Jenis build tidak dikenali: $BUILD_TYPE"
+                exit 1
+                ;;
+            esac
+
+            # --- Tambahkan config KSU ke defconfig yang dipilih ---
+            # Path mengikuti input "defconfig" (relatif terhadap
+            # arch/arm64/configs/), mis. vendor/whyred-perf_defconfig atau
+            # vendor/lavender-perf_defconfig. Hanya file itu yang diubah.
+            DEFCONFIG_NAME="${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}"
+            DEFCONFIG_FILE="arch/arm64/configs/${DEFCONFIG_NAME}"
+
+            if [ ! -f "$DEFCONFIG_FILE" ]; then
+              echo "::error::Defconfig tidak ditemukan: $DEFCONFIG_FILE (cek input defconfig)"
+              exit 1
+            fi
+
+            echo "--- Config KSU ($BUILD_TYPE) -> $DEFCONFIG_FILE ---"
+            apply_defconfig_entries "$DEFCONFIG_FILE" "${KSU_CONFIGS[@]}"
+
+            # --- Terapkan patch (SETELAH defconfig, SEBELUM setup.sh) ---
+            for url in "${KSU_PATCHES[@]}"; do
+              apply_ksu_patch "$url"
+            done
+
+            # --- Setup KSU (dijalankan SETELAH semua patch diterapkan) ---
+            # Bersihkan sisa KSU sebelumnya (untuk semua jenis build) supaya
+            # setup.sh selalu clone ulang dan membuat symlink baru.
+            rm -rf KernelSU KernelSU-Next drivers/kernelsu
+
+            case "$BUILD_TYPE" in
+              ksu-next)
+                echo "--- Setup KernelSU-Next (legacy) ---"
+                curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+                KSU_DIR="KernelSU-Next"   # setup.sh KernelSU-Next clone ke folder ini
+                ;;
+              bakasu)
+                echo "--- Setup BakaSU ---"
+                curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash
+                KSU_DIR="KernelSU"        # setup.sh BakaSU clone ke folder ini
+                ;;
+            esac
+
+            if [ ! -d "$KSU_DIR" ]; then
+              echo "::error::Folder $KSU_DIR tidak ada setelah setup ($BUILD_TYPE)"
+              echo "Folder di root source kernel:"
+              ls -d -- */ 2>/dev/null || true
+              exit 1
+            fi
+            echo "Folder KSU terdeteksi: $KSU_DIR"
+
+            echo "Integrasi KSU selesai - lanjut ke build kernel"
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
+      # 7.56. INTEGRASI NOMOUNT (opsional, berdiri sendiri)
+      #       NoMount adalah subsistem VFS di fs/nomount. setup.sh hanya
+      #       memasang symlink fs/nomount + satu baris di fs/Makefile dan
+      #       fs/Kconfig (CONFIG_NOMOUNT default y), tanpa menyentuh
+      #       KernelSU. Jadi step ini tidak bergantung pada pilihan
+      #       "Jenis build" (build_type=default pun tetap jalan).
+      #       Dijalankan setelah step KSU.
+      # ------------------------------------------------------------------
+      - name: Integrasi NoMount
+        if: ${{ (github.event.inputs.nomount || 'tidak') == 'iya' }}
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+
+          {
+            echo "=== NoMount ==="
+            curl -fLSs "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" | bash -
+            echo "NoMount selesai - lanjut ke build kernel"
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
+      # 7.58. NETRALKAN FLAG WARNING YANG TIDAK DIKENAL CLANG
+      #       Source kernel menambahkan -Wno-default-const-init-unsafe
+      #       (flag baru, hanya dikenal Clang 21 ke atas) secara langsung
+      #       di Makefile, sedangkan kernel dibuild dengan -Werror. Di Clang
+      #       yang lebih lama flag itu jadi error "unknown warning option"
+      #       dan build mati di kernel/bounds.s & scripts/mod/empty.o.
+      #       Step ini mengetes dulu apakah clang yang terpasang mengenali
+      #       flag itu; kalau TIDAK, flag dihapus dari semua Makefile/Kbuild/
+      #       *.mk di source. Menghapusnya aman: itu hanya mematikan warning
+      #       yang memang belum ada di clang lama. Kalau clang-nya sudah
+      #       mengenali flag itu (mis. toolchain baru), step tidak mengubah
+      #       apa pun.
+      # ------------------------------------------------------------------
+      - name: Netralkan flag warning clang baru
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          FLAG="-Wno-default-const-init-unsafe"
+
+          {
+            echo "=== Cek flag clang: $FLAG ==="
+            clang --version | head -n1
+
+            if clang -Werror "$FLAG" -c -x c /dev/null -o /dev/null 2>/dev/null; then
+              echo "Clang ini mengenali $FLAG, tidak ada yang diubah"
+            else
+              echo "Clang ini TIDAK mengenali $FLAG -> hapus dari Makefile source"
+              FILES="$(grep -rIlF \
+                --include='Makefile*' --include='Kbuild*' --include='*.mk' --include='*.include' \
+                -- "$FLAG" . || true)"
+
+              if [ -z "$FILES" ]; then
+                echo "::warning::$FLAG tidak ditemukan di Makefile/Kbuild/*.mk source (mungkin datang dari tempat lain)"
+              else
+                echo "$FILES" | while read -r f; do
+                  sed -i "s/ *${FLAG}//g" "$f"
+                  echo "Dihapus dari: $f"
+                done
+              fi
+            fi
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
+      # 7.6. SIAPKAN NAMA ARTIFACT
+      #      Format: kernel-4.19-{branch}-{run_number}-{tanggal}
+      #      Contoh: kernel-4.19-cp-st-7-22062026
+      #      Slash di nama branch (mis. release/v1) diganti jadi "-" karena
+      #      nama artifact tidak boleh mengandung "/".
+      #      Ditaruh sebelum step Build & pakai always() supaya nama ini
+      #      tetap tersedia walau build/verify gagal di tengah jalan -
+      #      dengan begitu log build tetap bisa terupload dengan nama yang benar.
+      # ------------------------------------------------------------------
+      - name: Siapkan nama artifact
+        id: meta
+        if: always()
+        run: |
+          BRANCH_NAME="${{ github.event.inputs.kernel_branch || 'back' }}"
+          BRANCH_SAFE="${BRANCH_NAME//\//-}"
+          TANGGAL=$(date +'%d%m%Y')
+          echo "artifact_name=kernel-4.19-${BRANCH_SAFE}-${{ github.run_number }}-${TANGGAL}" >> "$GITHUB_OUTPUT"
+          # Nama zip .config (dan nama file di dalamnya):
+          # config-{nomor build}-{nama branch}-{device dari defconfig}
+          echo "config_name=config-${{ github.run_number }}-${BRANCH_SAFE}-${{ steps.device.outputs.lower }}" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------
+      # 8. BUILD KERNEL (dengan timer)
+      # ------------------------------------------------------------------
+      - name: Build kernel
+        id: build
+        run: |
+          START_TIME=$(date +%s)
+
+          cd "$KERNEL_DIR"
+          mkdir -p "$OUT_DIR"
+
+          DEFCONFIG="${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}"
+          LTO_MODE="${{ github.event.inputs.lto_mode || 'thin' }}"
+          TOOLCHAIN="${{ steps.tcver.outputs.toolchain }}"
+
+          # --- Host & timestamp build (custom, default timezone UTC) ---
+          BUILD_TZ="${{ github.event.inputs.build_timezone || 'UTC' }}"
+          CUSTOM_HOST="${{ github.event.inputs.kbuild_build_host }}"
+          CUSTOM_TIMESTAMP="${{ github.event.inputs.kbuild_build_timestamp }}"
+
+          # Default: builder@ardiantowb. Input boleh diisi "host" saja (user
+          # tetap "builder") atau lengkap "user@host" untuk override keduanya.
+          if [ -z "$CUSTOM_HOST" ]; then
+            BUILD_USER="builder"
+            BUILD_HOST="ardiantowb"
+          elif [[ "$CUSTOM_HOST" == *"@"* ]]; then
+            BUILD_USER="${CUSTOM_HOST%%@*}"
+            BUILD_HOST="${CUSTOM_HOST#*@}"
+          else
+            BUILD_USER="builder"
+            BUILD_HOST="$CUSTOM_HOST"
+          fi
+
+          if [ -n "$CUSTOM_TIMESTAMP" ]; then
+            BUILD_TIMESTAMP="$CUSTOM_TIMESTAMP"
+          else
+            BUILD_TIMESTAMP="$(TZ="$BUILD_TZ" date '+%a %B %d %H:%M:%S %Z %Y')"
+          fi
+
+          # SDM660 (Kryo 260: Cortex-A73 + Cortex-A53, ARMv8-A) tidak
+          # membawa LSE atomic instructions (baru ada di ARMv8.1-A ke
+          # atas), tapi Clang untuk target armv8-a generik tetap bisa
+          # menyisipkan pemanggilan outline-atomics yang butuh resolusi
+          # ifunc saat runtime - sesuatu yang tidak didukung di ruang
+          # kernel. Sama seperti optimasi di chopin, -mno-outline-atomics
+          # ditambahkan sebagai pengaman supaya build tidak menyisipkan
+          # pemanggilan tersebut.
+          CUSTOM_CFLAGS="-march=armv8-a -mno-outline -mno-outline-atomics"
+
+          # AOSP Clang 17 (r487747c) menyertakan model MLGO (machine-learning
+          # guided optimization) untuk alokasi register, dilatih dari artefak
+          # ARM64 ThinLTO userspace - belum tentu cocok untuk kode kernel.
+          # Matikan lewat -mllvm agar kembali ke heuristic register allocator
+          # bawaan LLVM.
+          if [ "$TOOLCHAIN" = "aosp17" ]; then
+            CUSTOM_CFLAGS="$CUSTOM_CFLAGS -mllvm -regalloc-enable-advisor=default"
+          fi
+
+          TOOLCHAIN_ARGS=(
+            ARCH=arm64
+            CC="ccache clang"
+            HOSTCC="ccache clang"
+            HOSTCXX="ccache clang++"
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            READELF=llvm-readelf
+            OBJSIZE=llvm-size
+            LLVM=1
+            LLVM_IAS=1
+            KBUILD_BUILD_USER="$BUILD_USER"
+            KBUILD_BUILD_HOST="$BUILD_HOST"
+            KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            KCFLAGS="$CUSTOM_CFLAGS"
+          )
+
+          if [ "$LTO_MODE" != "none" ]; then
+            TOOLCHAIN_ARGS+=(LTO="$LTO_MODE")
+          fi
+
+          echo "=== Defconfig: $DEFCONFIG | Toolchain: $TOOLCHAIN | LTO: $LTO_MODE | Host: ${BUILD_USER}@${BUILD_HOST} | Timestamp: ${BUILD_TIMESTAMP} ==="
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+
+          # tee -a (bukan tee): log dari step LTO/KSU/NoMount di atas tidak boleh
+          # tertimpa. File build.log dibuat otomatis kalau belum ada.
+          make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" "$DEFCONFIG" 2>&1 | tee -a "$LOG_FILE"
+
+          # --- Cek LTO / KSU / NoMount di .config ---
+          # Opsi bisa gugur diam-diam kalau dependensinya tidak terpenuhi
+          # (mis. LD bukan lld) atau simbolnya tidak ada di Kconfig.
+          # Hanya peringatan (build lanjut).
+          CFG="$OUT_DIR/.config"
+
+          if [ "$LTO_MODE" = "none" ]; then
+            if grep -q '^CONFIG_LTO_CLANG=y' "$CFG"; then
+              echo "::warning::LTO none dipilih tetapi CONFIG_LTO_CLANG masih =y di .config" | tee -a "$LOG_FILE"
+            fi
+          else
+            if ! grep -q '^CONFIG_LTO_CLANG=y' "$CFG"; then
+              echo "::warning::LTO ${LTO_MODE} dipilih tetapi CONFIG_LTO_CLANG bukan =y di .config (simbol tidak ada di Kconfig atau dependensi tidak terpenuhi)" | tee -a "$LOG_FILE"
+            fi
+          fi
+          if [ "$LTO_MODE" = "thin" ] && grep -q '^CONFIG_LTO_CLANG_FULL=y' "$CFG"; then
+            echo "::warning::LTO thin dipilih tetapi CONFIG_LTO_CLANG_FULL masih =y di .config" | tee -a "$LOG_FILE"
+          fi
+          if [ "$LTO_MODE" = "full" ] && { grep -q '^CONFIG_LTO_CLANG_THIN=y' "$CFG" || grep -q '^CONFIG_THINLTO=y' "$CFG"; }; then
+            echo "::warning::LTO full dipilih tetapi CONFIG_LTO_CLANG_THIN/CONFIG_THINLTO masih =y di .config" | tee -a "$LOG_FILE"
+          fi
+
+          # Simbol KSU yang harus =y sesuai jenis build (sama dengan config
+          # yang ditambahkan di step Integrasi KSU).
+          case "${{ github.event.inputs.build_type || 'default' }}" in
+            ksu-next) KSU_SYMS="CONFIG_KSU" ;;
+            bakasu)   KSU_SYMS="CONFIG_KSU CONFIG_KSU_MANUAL_HOOK" ;;
+            *)        KSU_SYMS="" ;;
+          esac
+          for sym in $KSU_SYMS; do
+            if ! grep -q "^${sym}=y" "$CFG"; then
+              echo "::warning::Jenis build '${{ github.event.inputs.build_type || 'default' }}' dipilih tetapi ${sym} bukan =y di .config (simbol tidak ada di Kconfig atau dependensi tidak terpenuhi)" | tee -a "$LOG_FILE"
+            fi
+          done
+          if [ "${{ github.event.inputs.nomount || 'tidak' }}" = "iya" ] && ! grep -q '^CONFIG_NOMOUNT=y' "$CFG"; then
+            echo "::warning::NoMount dipilih tetapi CONFIG_NOMOUNT bukan =y di .config" | tee -a "$LOG_FILE"
+          fi
+
+          # --- Pra-build drivers/kernelsu (hanya build_type bukan default) ---
+          # Kbuild KernelSU-Next menyisipkan backport ke source kernel lewat
+          # "sed -i" SAAT Kbuild-nya di-parse: fungsi can_umount/path_umount di
+          # fs/namespace.c, deklarasinya di fs/internal.h, dan filter_count di
+          # include/linux/seccomp.h. Pada "make -j" parse itu terjadi di tengah
+          # build, jadi fs/namespace.o kadang sudah terlanjur dikompilasi TANPA
+          # path_umount -> link gagal: "undefined symbol: path_umount". Bisa
+          # lolos atau gagal tergantung urutan kompilasi (whyred kebetulan
+          # lolos, lavender kalah balapan). Membangun drivers/kernelsu/ lebih
+          # dulu memaksa semua sed selesai SEBELUM file kernel lain dikompilasi.
+          BUILD_TYPE="${{ github.event.inputs.build_type || 'default' }}"
+          if [ "$BUILD_TYPE" != "default" ]; then
+            echo "=== Pra-build drivers/kernelsu (backport Kbuild KSU diterapkan lebih awal) ===" | tee -a "$LOG_FILE"
+            make -j"$(nproc --all)" O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" drivers/kernelsu/ 2>&1 | tee -a "$LOG_FILE"
+            PRE_EXIT=${PIPESTATUS[0]}
+            if [ "$PRE_EXIT" -ne 0 ]; then
+              echo "::error::Pra-build drivers/kernelsu gagal (exit $PRE_EXIT)" | tee -a "$LOG_FILE"
+              exit "$PRE_EXIT"
+            fi
+
+            # KernelSU-Next legacy butuh path_umount(); pastikan sed-nya benar-
+            # benar menyisipkan fungsinya (sed diam-diam tidak melakukan apa
+            # pun kalau anchor "static bool is_mnt_ns_file" tidak ada di source).
+            if [ "$BUILD_TYPE" = "ksu-next" ] && ! grep -q '^int path_umount' fs/namespace.c; then
+              echo "::error::path_umount tidak ada di fs/namespace.c setelah Kbuild KSU-Next berjalan (anchor 'static bool is_mnt_ns_file' tidak ada di source ini?)" | tee -a "$LOG_FILE"
+              exit 1
+            fi
+          fi
+
+          make -j"$(nproc --all)" O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
+          BUILD_EXIT=${PIPESTATUS[0]}
+
+          ccache -s | tee -a "$LOG_FILE"
+
+          END_TIME=$(date +%s)
+          DURATION=$((END_TIME - START_TIME))
+          MIN=$((DURATION / 60))
+          SEC=$((DURATION % 60))
+
+          echo "-----------------------------------------------------"
+          echo "Waktu total kompilasi: ${MIN} menit ${SEC} detik"
+          echo "-----------------------------------------------------"
+
+          # Simpan sebagai output step agar bisa dipakai di step summary/step lain
+          echo "duration_min=${MIN}" >> "$GITHUB_OUTPUT"
+          echo "duration_sec=${SEC}" >> "$GITHUB_OUTPUT"
+          echo "defconfig=${DEFCONFIG}" >> "$GITHUB_OUTPUT"
+          echo "lto_mode=${LTO_MODE}" >> "$GITHUB_OUTPUT"
+          echo "toolchain=${TOOLCHAIN}" >> "$GITHUB_OUTPUT"
+          echo "build_host=${BUILD_USER}@${BUILD_HOST}" >> "$GITHUB_OUTPUT"
+          echo "build_timestamp=${BUILD_TIMESTAMP}" >> "$GITHUB_OUTPUT"
+
+          exit "$BUILD_EXIT"
+
+      # ------------------------------------------------------------------
+      # 9. CEK HASIL BUILD
+      # ------------------------------------------------------------------
+      - name: Verify build output
+        run: |
+          if [ -f "$OUT_DIR/arch/arm64/boot/Image.gz-dtb" ] || [ -f "$OUT_DIR/arch/arm64/boot/Image.gz" ]; then
+            echo "BUILD BERHASIL"
+          else
+            echo "BUILD GAGAL - file Image.gz tidak ditemukan"
+            exit 1
+          fi
+
+      # ------------------------------------------------------------------
+      # 9.5. PAKET ANYKERNEL3
+      #      Chopin pakai Image + dtb terpisah, tapi build sdm660 ini
+      #      sudah menghasilkan Image.gz-dtb gabungan langsung, jadi
+      #      itu yang dipakai untuk AnyKernel3.
+      # ------------------------------------------------------------------
+      - name: Paket AnyKernel3
+        run: |
+          BOOT_DIR="${{ env.OUT_DIR }}/arch/arm64/boot"
+
+          cp -f "${BOOT_DIR}/Image.gz-dtb" ./AnyKernel3/
+          [ -f "${BOOT_DIR}/dtbo.img" ] && cp -f "${BOOT_DIR}/dtbo.img" ./AnyKernel3/
+
+          cd AnyKernel3/
+          zip -q -r "${{ github.workspace }}/${{ steps.meta.outputs.artifact_name }}.zip" *
+
+      # ------------------------------------------------------------------
+      # 9.6. PAKET .CONFIG
+      #      .config final (hasil defconfig yang dipilih + config KSU/NoMount
+      #      kalau aktif) dibungkus zip terpisah. Selalu dibuat apa pun
+      #      pilihan artifact_scope-nya, dan tetap dibuat walau build gagal
+      #      (berguna untuk debugging), juga kalau workflow dibatalkan
+      #      (Cancel) setelah kompilasi dimulai, karena step ini memakai
+      #      if: always() dan .config sudah ada sejak tahap defconfig di
+      #      step "Build kernel".
+      #      Zip dan file di dalamnya dinamai config-{nomor build}-
+      #      {nama branch}-{device} (file di dalam zip tidak tersembunyi
+      #      seperti .config). Zip tetap diperlukan: upload-artifact
+      #      mengabaikan file tersembunyi secara default, jadi .config
+      #      tidak ikut terupload lewat folder out lengkap.
+      # ------------------------------------------------------------------
+      - name: Paket .config
+        if: always()
+        run: |
+          CFG="${{ env.OUT_DIR }}/.config"
+          CFG_NAME="${{ steps.meta.outputs.config_name }}"
+          ZIP="${{ github.workspace }}/${CFG_NAME}.zip"
+
+          if [ -f "$CFG" ]; then
+            TMPD="$(mktemp -d)"
+            cp "$CFG" "$TMPD/$CFG_NAME"
+            ( cd "$TMPD" && zip -q "$ZIP" "$CFG_NAME" )
+            echo "Zip .config dibuat ($CFG_NAME): $(du -h "$ZIP" | cut -f1)"
+          else
+            echo "::warning::.config tidak ditemukan di ${{ env.OUT_DIR }}, zip .config dilewati"
+          fi
+
+      # ------------------------------------------------------------------
+      # 10. UPLOAD ARTIFACT
+      #     Zip AnyKernel3 (siap flash, berisi Image.gz-dtb) dan zip
+      #     .config SELALU diupload apa pun pilihan artifact_scope-nya,
+      #     langsung sebagai file .zip (archive: false, tanpa dibungkus zip lagi).
+      #     "ringkas"  -> tambahan folder boot mentah (Image, Image.gz,
+      #                   Image.gz-dtb, dan folder dts/.../*.dtb di dalamnya)
+      #     "lengkap"  -> tambahan seluruh isi out/ seperti hasil build local
+      #                   (vmlinux, System.map, semua .o, dll). Bisa beberapa
+      #                   GB & lebih lama diupload. Folder boot mentah sudah
+      #                   ikut terangkut di dalam folder out/ ini juga.
+      # ------------------------------------------------------------------
+      - name: Upload AnyKernel3 (siap flash)
+        uses: actions/upload-artifact@v7
+        with:
+          # archive: false = file .zip diupload langsung, tidak dibungkus
+          # zip lagi, jadi bisa langsung di-flash tanpa extract dulu. Nama
+          # artifact otomatis = nama file (kernel-4.19-...zip, input "name"
+          # diabaikan oleh action).
+          path: ${{ github.workspace }}/${{ steps.meta.outputs.artifact_name }}.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload .config (zip terpisah)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          # archive: false = file .zip diupload langsung, tidak dibungkus
+          # zip lagi. Nama artifact otomatis = nama file
+          # (config-...-{device}.zip, input "name" diabaikan oleh action).
+          path: ${{ github.workspace }}/${{ steps.meta.outputs.config_name }}.zip
+          archive: false
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload kernel image (ringkas - folder boot)
+        if: ${{ (github.event.inputs.artifact_scope || 'ringkas') == 'ringkas' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}-boot
+          path: ${{ env.OUT_DIR }}/arch/arm64/boot
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload kernel build (lengkap, seluruh folder out / seperti build local)
+        if: ${{ github.event.inputs.artifact_scope == 'lengkap' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}-out
+          path: ${{ env.OUT_DIR }}
+          if-no-files-found: warn
+          retention-days: 7
+
+      # ------------------------------------------------------------------
+      # 10.5. UPLOAD LOG BUILD
+      #       Selalu jalan (always()) baik build sukses maupun gagal, supaya
+      #       log tetap bisa dicek kalau ada error. File log terpisah dari
+      #       zip kernel, jadi tidak mempengaruhi ukuran/isi artifact kernel.
+      # ------------------------------------------------------------------
+      - name: Upload log build
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}-log
+          path: ${{ github.workspace }}/build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      # ------------------------------------------------------------------
+      # 11. STEP SUMMARY
+      #     Tampilkan ringkasan build (waktu, defconfig, LTO) langsung di
+      #     halaman run GitHub Actions
+      # ------------------------------------------------------------------
+      - name: Build summary
+        if: always()
+        run: |
+          {
+            echo "## Ringkasan Build Kernel"
+            echo ""
+            echo "| Item | Nilai |"
+            echo "|---|---|"
+            echo "| Kernel repo | \`${{ github.event.inputs.kernel_repo || 'https://github.com/kucingoranye/android_kernel_xiaomi_sdm660_419' }}\` |"
+            echo "| Kernel branch | \`${{ github.event.inputs.kernel_branch || 'back' }}\` |"
+            echo "| Defconfig | \`${{ steps.build.outputs.defconfig }}\` |"
+            echo "| Toolchain | \`${{ steps.build.outputs.toolchain }}\` |"
+            echo "| Mode LTO | \`${{ steps.build.outputs.lto_mode }}\` |"
+            echo "| Jenis build | \`${{ github.event.inputs.build_type || 'default' }}\` |"
+            echo "| NoMount | \`${{ github.event.inputs.nomount || 'tidak' }}\` |"
+            echo "| Build host | \`${{ steps.build.outputs.build_host }}\` |"
+            echo "| Build timestamp | \`${{ steps.build.outputs.build_timestamp }}\` |"
+            echo "| Waktu kompilasi | **${{ steps.build.outputs.duration_min }} menit ${{ steps.build.outputs.duration_sec }} detik** |"
+            echo "| Status | ${{ job.status }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
