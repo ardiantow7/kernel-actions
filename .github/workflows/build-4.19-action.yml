@@ -611,6 +611,51 @@ jobs:
           } 2>&1 | tee -a "$LOG_FILE"
 
       # ------------------------------------------------------------------
+      # 7.58. NETRALKAN FLAG WARNING YANG TIDAK DIKENAL CLANG
+      #       Source kernel menambahkan -Wno-default-const-init-unsafe
+      #       (flag baru, hanya dikenal Clang 21 ke atas) secara langsung
+      #       di Makefile, sedangkan kernel dibuild dengan -Werror. Di Clang
+      #       yang lebih lama flag itu jadi error "unknown warning option"
+      #       dan build mati di kernel/bounds.s & scripts/mod/empty.o.
+      #       Step ini mengetes dulu apakah clang yang terpasang mengenali
+      #       flag itu; kalau TIDAK, flag dihapus dari semua Makefile/Kbuild/
+      #       *.mk di source. Menghapusnya aman: itu hanya mematikan warning
+      #       yang memang belum ada di clang lama. Kalau clang-nya sudah
+      #       mengenali flag itu (mis. toolchain baru), step tidak mengubah
+      #       apa pun.
+      # ------------------------------------------------------------------
+      - name: Netralkan flag warning clang baru
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          FLAG="-Wno-default-const-init-unsafe"
+
+          {
+            echo "=== Cek flag clang: $FLAG ==="
+            clang --version | head -n1
+
+            if clang -Werror "$FLAG" -c -x c /dev/null -o /dev/null 2>/dev/null; then
+              echo "Clang ini mengenali $FLAG, tidak ada yang diubah"
+            else
+              echo "Clang ini TIDAK mengenali $FLAG -> hapus dari Makefile source"
+              FILES="$(grep -rIlF \
+                --include='Makefile*' --include='Kbuild*' --include='*.mk' --include='*.include' \
+                -- "$FLAG" . || true)"
+
+              if [ -z "$FILES" ]; then
+                echo "::warning::$FLAG tidak ditemukan di Makefile/Kbuild/*.mk source (mungkin datang dari tempat lain)"
+              else
+                echo "$FILES" | while read -r f; do
+                  sed -i "s/ *${FLAG}//g" "$f"
+                  echo "Dihapus dari: $f"
+                done
+              fi
+            fi
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
       # 7.6. SIAPKAN NAMA ARTIFACT
       #      Format: kernel-4.19-{branch}-{run_number}-{tanggal}
       #      Contoh: kernel-4.19-cp-st-7-22062026
