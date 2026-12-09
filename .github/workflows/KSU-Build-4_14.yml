@@ -11,7 +11,7 @@ on:
       kernel_branch:
         description: 'Branch pada repositori source kernel di atas'
         required: false
-        default: 'chopin'
+        default: 'lineage-24.0'
         type: string
       defconfig:
         description: 'Defconfig yang dipakai'
@@ -794,6 +794,20 @@ jobs:
                   grep -n -B1 -A1 "static_call.h" "$KINC" || true
                 else
                   echo "::warning::$KINC tidak ditemukan, patch static_call.h dilewati"
+                fi
+
+                # Fix kernel 4.14: kernel_compat.h SukiSU mendefinisikan KSU_CAN_USE_KPM
+                # untuk kernel >= 4.4, padahal komentar & commit upstream menyebut KPM
+                # hanya didukung >= 5.10. Akibatnya source KPM ikut ter-compile di 4.14
+                # (walau CONFIG_KPM mati) dan gagal: access_ok() 3 argumen, task_struct.pids.
+                # Gate dinaikkan ke 5.10 sesuai maksud upstream. Idempotent.
+                KCOMPAT="KernelSU/kernel/kernel_compat.h"
+                if [ -f "$KCOMPAT" ]; then
+                  sed -i '/^#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0)$/{N;s/KERNEL_VERSION(4, 4, 0)\n#define KSU_CAN_USE_KPM/KERNEL_VERSION(5, 10, 0)\n#define KSU_CAN_USE_KPM/}' "$KCOMPAT"
+                  echo "Patch kernel_compat.h (gate KSU_CAN_USE_KPM >= 5.10):"
+                  grep -n -B1 "define KSU_CAN_USE_KPM" "$KCOMPAT" || true
+                else
+                  echo "::warning::$KCOMPAT tidak ditemukan, patch KPM dilewati"
                 fi
                 ;;
               kernelsu-next)
