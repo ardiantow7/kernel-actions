@@ -11,7 +11,7 @@ on:
       kernel_branch:
         description: 'Branch pada repositori source kernel di atas'
         required: false
-        default: 'lineage-24.0'
+        default: 'chopin'
         type: string
       defconfig:
         description: 'Defconfig yang dipakai'
@@ -660,7 +660,7 @@ jobs:
       #       NoMount sengaja dipisah ke step sendiri (lihat 9.56).
       #       Jenis build yang tersedia:
       #         bakasu          -> setup.sh BakaSU
-      #         sukisu          -> setup.sh SukiSU-Ultra (builtin)
+      #         sukisu          -> setup.sh SukiSU dari git.zako (shallow clone builtin)
       #         kernelsu-next   -> setup.sh KernelSU-Next (legacy)
       #         ksu-backslashxx -> setup.sh backslashxx/KernelSU (master)
       #       Jika build_type = default, step ini dilewati total dan
@@ -726,7 +726,28 @@ jobs:
                 ;;
               sukisu)
                 echo "--- Setup SukiSU ---"
-                curl -fLSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s builtin
+                CLONE_OK=0
+                for attempt in 1 2 3; do
+                  rm -rf KernelSU
+                  if GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=30 \
+                    git clone --depth=1 --branch builtin --single-branch \
+                    "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git" KernelSU; then
+                    CLONE_OK=1
+                    break
+                  fi
+                  echo "Clone SukiSU percobaan ke-${attempt} lambat/gagal, mengulang..."
+                  sleep 3
+                done
+
+                if [ "$CLONE_OK" -ne 1 ]; then
+                  echo "::error::Gagal mengkloning SukiSU setelah 3 percobaan (server timeout)"
+                  exit 1
+                fi
+
+                curl -fLSs --retry 3 --retry-delay 3 "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" -o /tmp/sukisu_setup.sh
+                sed -i 's/git clone /git clone --depth=1 /g' /tmp/sukisu_setup.sh
+                bash /tmp/sukisu_setup.sh builtin
+                rm -f /tmp/sukisu_setup.sh
                 ;;
               kernelsu-next)
                 echo "--- Setup KernelSU-Next ---"
