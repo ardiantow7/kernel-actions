@@ -773,6 +773,28 @@ jobs:
                 sed -i 's/git pull/git pull || true/g' /tmp/sukisu_setup.sh
                 bash /tmp/sukisu_setup.sh builtin
                 rm -f /tmp/sukisu_setup.sh
+
+                # Fix kernel 4.14: kernel_includes.h SukiSU (branch builtin) meng-include
+                # <linux/static_call.h> tanpa guard versi, padahal header itu baru ada
+                # di kernel >= 5.10. Dibungkus #if supaya build 4.14 tidak gagal.
+                # Idempotent: dilewati jika sudah di-guard (mis. setelah upstream memperbaiki).
+                KINC="KernelSU/kernel/kernel_includes.h"
+                if [ -f "$KINC" ]; then
+                  awk '{
+                    if ($0 == "#include <linux/static_call.h>" && prev !~ /KERNEL_VERSION\(5, 10, 0\)/) {
+                      print "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)"
+                      print $0
+                      print "#endif"
+                    } else {
+                      print $0
+                    }
+                    prev = $0
+                  }' "$KINC" > "$KINC.tmp" && mv "$KINC.tmp" "$KINC"
+                  echo "Patch kernel_includes.h (guard static_call.h >= 5.10):"
+                  grep -n -B1 -A1 "static_call.h" "$KINC" || true
+                else
+                  echo "::warning::$KINC tidak ditemukan, patch static_call.h dilewati"
+                fi
                 ;;
               kernelsu-next)
                 echo "--- Setup KernelSU-Next ---"
