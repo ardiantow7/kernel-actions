@@ -17,6 +17,11 @@ on:
         description: 'Defconfig yang dipakai'
         required: false
         default: 'chopin_defconfig'
+      nama_kernel:
+        description: 'Nama kernel (isi CONFIG_LOCALVERSION), misal -Knight. Default -gc31e35278ea8'
+        required: false
+        default: '-gc31e35278ea8'
+        type: string
       toolchain:
         description: 'Toolchain Clang yang dipakai'
         required: false
@@ -38,6 +43,14 @@ on:
           - none
           - thin
           - full
+      usb:
+        description: 'USB UDC name (default = musb-hdrc, tidak ada yang diubah; usb0 = terapkan patch UDC usb0)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - usb0
       droidspaces_enabled:
         description: 'Integrasikan Droidspaces (patch resmi + konfigurasi kernel)?'
         required: true
@@ -54,6 +67,14 @@ on:
           - sukisu
           - kernelsu-next
           - ksu-backslashxx
+      kpm:
+        description: 'KPM (hanya berlaku untuk jenis build sukisu). default = tidak ada yang diubah; tidak = nonaktifkan KPM (perbaikan bug KPM upstream di kernel 4.14)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - tidak
       ksu_version:
         description: 'Versi KSU'
         required: false
@@ -144,6 +165,11 @@ env:
   # (raw URL).
   PATCH_RAW_URL: https://raw.githubusercontent.com/ardiantow7/patch/main
 
+  # Sumber patch USB UDC name (menu "usb" = usb0):
+  #   1-kconfig-chopin.patch   -> drivers/usb/mtu3 (Kconfig USB_MTU3_UDC_NAME + dev_set_name)
+  #   2-defconfig-chopin.patch -> chopin_defconfig (CONFIG_USB_MTU3_UDC_NAME="usb0")
+  USB_PATCH_RAW_URL: https://raw.githubusercontent.com/kucingoranye/kernel_patches/main/usb0/chopin
+
   # --- Sumber tiap toolchain ---
   # proton13 -> Proton Clang (kdrag0n), rilis terakhir = Clang 13.0.0 (20210522)
   PROTON_CLANG_REPO: https://github.com/kdrag0n/proton-clang
@@ -196,6 +222,28 @@ jobs:
       # ------------------------------------------------------------------
       - name: Cek sisa disk
         run: df -h /
+
+      # ------------------------------------------------------------------
+      # 2.5. VALIDASI NAMA KERNEL (CONFIG_LOCALVERSION)
+      #      Dicek lebih awal supaya input yang salah gagal cepat, bukan
+      #      setelah toolchain selesai diunduh. Nilai dikirim lewat env
+      #      (bukan diinterpolasi ke script) supaya aman dari karakter khusus.
+      #      Karakter yang diizinkan: huruf, angka, titik, underscore, plus,
+      #      tilde, @ dan tanda minus. Nilai diterapkan apa adanya (tidak ada
+      #      tanda "-" yang ditambahkan otomatis).
+      # ------------------------------------------------------------------
+      - name: Validasi nama kernel
+        env:
+          KERNEL_NAME: ${{ github.event.inputs.nama_kernel || '-gc31e35278ea8' }}
+        run: |
+          if [[ ! "$KERNEL_NAME" =~ ^[A-Za-z0-9._+~@-]+$ ]]; then
+            echo "::error::Nama kernel tidak valid: '$KERNEL_NAME'. Hanya boleh huruf, angka, titik, underscore, plus, tilde, @ dan minus (tanpa spasi atau tanda kutip)."
+            exit 1
+          fi
+          if [[ "$KERNEL_NAME" != -* && "$KERNEL_NAME" != +* ]]; then
+            echo "::warning::Nama kernel '$KERNEL_NAME' tidak diawali '-' (hasil uname -r akan menempel langsung di versi kernel, misal 4.14.336${KERNEL_NAME}). Lanjut apa adanya."
+          fi
+          echo "CONFIG_LOCALVERSION akan diset ke: \"$KERNEL_NAME\""
 
       # ------------------------------------------------------------------
       # 3. SWAP TAMBAHAN
@@ -498,6 +546,78 @@ jobs:
           esac
 
       # ------------------------------------------------------------------
+      # 9.45. INTEGRASI USB (opsional, hanya jika menu usb = usb0)
+      #       Menerapkan patch dari $USB_PATCH_RAW_URL secara berurutan:
+      #         1) 1-kconfig-chopin.patch   (kode + Kconfig mtu3)
+      #         2) 2-defconfig-chopin.patch (CONFIG_USB_MTU3_UDC_NAME="usb0")
+      #       Harus jalan SEBELUM Droidspaces karena patch defconfig
+      #       bergantung pada baris terakhir chopin_defconfig, sedangkan
+      #       Droidspaces menambahkan konfigurasi di akhir defconfig.
+      #       Pilihan "default" melewati step ini total (tetap musb-hdrc,
+      #       tidak ada yang diubah).
+      #       Step ini HANYA menerapkan kedua file .patch, tanpa menyunting
+      #       defconfig sendiri.
+      #       - sudah diterapkan (mis. branch susfs-2.4-usb0) -> dilewati
+      #       - patch 1 atau patch 2 tidak cocok -> gagalkan build
+      # ------------------------------------------------------------------
+      - name: Integrasi USB (UDC usb0)
+        if: ${{ (github.event.inputs.usb || 'default') == 'usb0' }}
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          PATCH_DIR="${{ runner.temp }}/usb-patches"
+
+          mkdir -p "$PATCH_DIR"
+
+          {
+            echo "=== USB | udc=usb0 ==="
+
+            download_patch() {
+              local name="$1"
+              echo "Mengunduh patch: $USB_PATCH_RAW_URL/$name"
+              if ! curl -fLSs --retry 3 --retry-delay 3 "$USB_PATCH_RAW_URL/$name" -o "$PATCH_DIR/$name"; then
+                echo "::error::Gagal mengunduh patch $name dari $USB_PATCH_RAW_URL (pastikan file ada di repo patch)"
+                exit 1
+              fi
+            }
+
+            # Return 0 = sudah ada / berhasil diterapkan, 1 = tidak cocok
+            try_patch() {
+              local file="$PATCH_DIR/$1"
+              if patch -p1 -R --dry-run -s -f < "$file" >/dev/null 2>&1; then
+                echo "Sudah diterapkan, lewati: $1"
+                return 0
+              fi
+              if patch -p1 --dry-run -s -f < "$file" >/dev/null 2>&1; then
+                patch -p1 -s -f < "$file"
+                echo "Berhasil diterapkan: $1"
+                return 0
+              fi
+              return 1
+            }
+
+            # 1) Kconfig + driver mtu3
+            download_patch 1-kconfig-chopin.patch
+            if ! try_patch 1-kconfig-chopin.patch; then
+              echo "::error::Patch tidak bisa diterapkan (konflik / source berubah): 1-kconfig-chopin.patch"
+              patch -p1 --dry-run -f < "$PATCH_DIR/1-kconfig-chopin.patch" || true
+              exit 1
+            fi
+
+            # 2) Defconfig
+            download_patch 2-defconfig-chopin.patch
+            if ! try_patch 2-defconfig-chopin.patch; then
+              echo "::error::Patch tidak bisa diterapkan (konflik / source berubah): 2-defconfig-chopin.patch"
+              patch -p1 --dry-run -f < "$PATCH_DIR/2-defconfig-chopin.patch" || true
+              exit 1
+            fi
+
+            echo "Integrasi USB selesai - UDC name: usb0"
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
       # 9.5. INTEGRASI DROIDSPACES (opsional)
       # ------------------------------------------------------------------
       - name: Integrasi Droidspaces
@@ -685,11 +805,12 @@ jobs:
           HOOK_TYPE="${{ github.event.inputs.hook_type || 'default' }}"
           KSU_MANAGER="${{ github.event.inputs.ksu_manager || 'default' }}"
           HOOK_DETECT="${{ github.event.inputs.hook_detect || 'default' }}"
+          KPM="${{ github.event.inputs.kpm || 'default' }}"
 
           mkdir -p "$PATCH_DIR"
 
           {
-            echo "=== KSU | build_type=$BUILD_TYPE | ksu_version=$KSU_VERSION | hook_type=$HOOK_TYPE | ksu_manager=$KSU_MANAGER | hook_detect=$HOOK_DETECT ==="
+            echo "=== KSU | build_type=$BUILD_TYPE | kpm=$KPM | ksu_version=$KSU_VERSION | hook_type=$HOOK_TYPE | ksu_manager=$KSU_MANAGER | hook_detect=$HOOK_DETECT ==="
 
             # Terapkan 1 patch (idempotent). Argumen boleh berupa path
             # relatif di repo patch (misal "ksun/kbuild-ksun.patch"):
@@ -796,19 +917,30 @@ jobs:
                   echo "::warning::$KINC tidak ditemukan, patch static_call.h dilewati"
                 fi
 
-                # Fix kernel 4.14: kernel_compat.h SukiSU mendefinisikan KSU_CAN_USE_KPM
-                # untuk kernel >= 4.4, padahal komentar & commit upstream menyebut KPM
-                # hanya didukung >= 5.10. Akibatnya source KPM ikut ter-compile di 4.14
-                # (walau CONFIG_KPM mati) dan gagal: access_ok() 3 argumen, task_struct.pids.
-                # Gate dinaikkan ke 5.10 sesuai maksud upstream. Idempotent.
-                KCOMPAT="KernelSU/kernel/kernel_compat.h"
-                if [ -f "$KCOMPAT" ]; then
-                  sed -i '/^#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0)$/{N;s/KERNEL_VERSION(4, 4, 0)\n#define KSU_CAN_USE_KPM/KERNEL_VERSION(5, 10, 0)\n#define KSU_CAN_USE_KPM/}' "$KCOMPAT"
-                  echo "Patch kernel_compat.h (gate KSU_CAN_USE_KPM >= 5.10):"
-                  grep -n -B1 "define KSU_CAN_USE_KPM" "$KCOMPAT" || true
-                else
-                  echo "::warning::$KCOMPAT tidak ditemukan, patch KPM dilewati"
-                fi
+                # Menu kpm:
+                #   default -> tidak ada yang diubah (bug KPM upstream dibiarkan)
+                #   tidak   -> nonaktifkan KPM: kernel_compat.h SukiSU mendefinisikan
+                #              KSU_CAN_USE_KPM untuk kernel >= 4.4, padahal komentar &
+                #              commit upstream menyebut KPM hanya didukung >= 5.10.
+                #              Akibatnya source KPM ikut ter-compile di 4.14 (walau
+                #              CONFIG_KPM mati) dan gagal: access_ok() 3 argumen,
+                #              task_struct.pids. Gate dinaikkan ke 5.10. Idempotent.
+                case "$KPM" in
+                  default)
+                    echo "KPM: default (tidak ada yang diubah)"
+                    ;;
+                  tidak)
+                    KCOMPAT="KernelSU/kernel/kernel_compat.h"
+                    if [ -f "$KCOMPAT" ]; then
+                      sed -i '/^#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0)$/{N;s/KERNEL_VERSION(4, 4, 0)\n#define KSU_CAN_USE_KPM/KERNEL_VERSION(5, 10, 0)\n#define KSU_CAN_USE_KPM/}' "$KCOMPAT"
+                      echo "KPM: dinonaktifkan - patch kernel_compat.h (gate KSU_CAN_USE_KPM >= 5.10):"
+                      grep -n -B1 "define KSU_CAN_USE_KPM" "$KCOMPAT" || true
+                    else
+                      echo "::warning::$KCOMPAT tidak ditemukan, patch KPM dilewati"
+                    fi
+                    ;;
+                  *) echo "::error::Pilihan kpm tidak dikenali: $KPM"; exit 1 ;;
+                esac
                 ;;
               kernelsu-next)
                 echo "--- Setup KernelSU-Next ---"
@@ -820,6 +952,10 @@ jobs:
                 ;;
               *) echo "::error::Jenis build tidak dikenali: $BUILD_TYPE"; exit 1 ;;
             esac
+
+            if [ "$KPM" = "tidak" ] && [ "$BUILD_TYPE" != "sukisu" ]; then
+              echo "Catatan: menu kpm hanya berlaku untuk jenis build sukisu, diabaikan untuk $BUILD_TYPE"
+            fi
 
             # Nama folder hasil setup berbeda per jenis build: KernelSU-Next
             # membuat "KernelSU-Next/", sedangkan yang lain membuat "KernelSU/".
@@ -917,6 +1053,8 @@ jobs:
       # ------------------------------------------------------------------
       - name: Build kernel
         id: build
+        env:
+          KERNEL_NAME: ${{ github.event.inputs.nama_kernel || '-gc31e35278ea8' }}
         run: |
           START_TIME=$(date +%s)
 
@@ -1016,6 +1154,13 @@ jobs:
           #           butuh LTO)
           SC="$KERNEL_DIR/scripts/config"
           CFG="$OUT_DIR/.config"
+
+          # --- Nama kernel: CONFIG_LOCALVERSION ---
+          # Selalu di-set eksplisit ke nilai menu "nama_kernel" (default
+          # -gc31e35278ea8), jadi hasilnya tidak bergantung pada nilai
+          # LOCALVERSION di defconfig. Diverifikasi lagi sesudah olddefconfig.
+          "$SC" --file "$CFG" --set-str LOCALVERSION "$KERNEL_NAME"
+
           case "$LTO_MODE" in
             thin) "$SC" --file "$CFG" -e LTO_CLANG -e THINLTO ;;
             full) "$SC" --file "$CFG" -e LTO_CLANG -d THINLTO ;;
@@ -1048,6 +1193,13 @@ jobs:
             make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" olddefconfig 2>&1 | tee -a "$LOG_FILE"
           fi
 
+          echo "--- Nama kernel hasil akhir ---" | tee -a "$LOG_FILE"
+          grep -E '^(# )?CONFIG_LOCALVERSION(_AUTO)?[= ]' "$CFG" | tee -a "$LOG_FILE" || true
+          if ! grep -qxF "CONFIG_LOCALVERSION=\"${KERNEL_NAME}\"" "$CFG"; then
+            echo "::error::CONFIG_LOCALVERSION di .config tidak sama dengan nama kernel yang dipilih ('${KERNEL_NAME}'), cek log di atas" | tee -a "$LOG_FILE"
+            exit 1
+          fi
+
           echo "--- Konfigurasi LTO/CFI/SCS hasil akhir ---" | tee -a "$LOG_FILE"
           grep -E '^(# )?CONFIG_(LTO_CLANG|THINLTO|CFI_CLANG|CFI_PERMISSIVE|SHADOW_CALL_STACK|MODVERSIONS|MODULE_REL_CRCS|FHANDLE|NOMOUNT)[= ]' "$CFG" | tee -a "$LOG_FILE" || true
 
@@ -1068,6 +1220,17 @@ jobs:
           if [ "$LTO_OK" != 1 ]; then
             echo "::error::Mode LTO '$LTO_MODE' gagal diterapkan ke .config (cek simbol LTO_CLANG/THINLTO di Kconfig tree ini, lihat log di atas)"
             exit 1
+          fi
+
+          # --- Cek USB UDC name di .config ---
+          # Opsi dari patch usb0 bisa gugur diam-diam saat olddefconfig kalau
+          # dependensinya (USB_MTU3_PLAT_PHONE) tidak aktif di defconfig ini.
+          if [ "${{ github.event.inputs.usb || 'default' }}" = "usb0" ]; then
+            echo "--- Konfigurasi USB UDC ---" | tee -a "$LOG_FILE"
+            grep -E '^(# )?CONFIG_USB_MTU3(_PLAT_PHONE|_UDC_NAME)[= ]' "$CFG" | tee -a "$LOG_FILE" || true
+            if ! grep -qx 'CONFIG_USB_MTU3_UDC_NAME="usb0"' "$CFG"; then
+              echo "::warning::USB usb0 dipilih tetapi CONFIG_USB_MTU3_UDC_NAME bukan \"usb0\" di .config (CONFIG_USB_MTU3_PLAT_PHONE tidak aktif?)" | tee -a "$LOG_FILE"
+            fi
           fi
 
           # --- Cek Droidspaces / NoMount di .config ---
@@ -1119,6 +1282,7 @@ jobs:
           echo "defconfig=${DEFCONFIG}" >> "$GITHUB_OUTPUT"
           echo "toolchain=${TOOLCHAIN}" >> "$GITHUB_OUTPUT"
           echo "lto_mode=${LTO_MODE}" >> "$GITHUB_OUTPUT"
+          echo "kernel_name=${KERNEL_NAME}" >> "$GITHUB_OUTPUT"
           echo "kcflags=${CUSTOM_CFLAGS}" >> "$GITHUB_OUTPUT"
           echo "build_host=${BUILD_USER}@${BUILD_HOST}" >> "$GITHUB_OUTPUT"
           echo "build_timestamp=${BUILD_TIMESTAMP}" >> "$GITHUB_OUTPUT"
@@ -1285,11 +1449,14 @@ jobs:
             echo "| Kernel branch | \`${{ github.event.inputs.kernel_branch || 'lineage-24.0' }}\` |"
             echo "| Defconfig | \`${{ steps.build.outputs.defconfig }}\` |"
             echo "| Toolchain | \`${{ steps.build.outputs.toolchain }}\` |"
+            echo "| Nama kernel | \`${{ steps.build.outputs.kernel_name }}\` |"
             echo "| Mode LTO | \`${{ steps.build.outputs.lto_mode }}\` |"
+            echo "| USB UDC | \`${{ (github.event.inputs.usb || 'default') == 'usb0' && 'usb0' || 'musb-hdrc (default)' }}\` |"
             echo "| KCFLAGS | \`${{ steps.build.outputs.kcflags }}\` |"
             echo "| Droidspaces | ${{ github.event.inputs.droidspaces_enabled }} |"
             echo "| Banner | \`${{ github.event.inputs.banner || 'rilis' }}\` |"
             echo "| Jenis build | \`${{ github.event.inputs.build_type || 'default' }}\` |"
+            echo "| KPM | \`${{ ((github.event.inputs.build_type || 'default') == 'sukisu' && (github.event.inputs.kpm || 'default')) || '-' }}\` |"
             echo "| Versi KSU | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.ksu_version || 'default')) || '-' }}\` |"
             echo "| Hook type | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.hook_type || 'default')) || '-' }}\` |"
             echo "| KSU manager | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.ksu_manager || 'default')) || '-' }}\` |"
