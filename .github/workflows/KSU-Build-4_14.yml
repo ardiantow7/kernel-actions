@@ -11,7 +11,7 @@ on:
       kernel_branch:
         description: 'Branch pada repositori source kernel di atas'
         required: false
-        default: 'lineage-24.0'
+        default: 'chopin'
         type: string
       defconfig:
         description: 'Defconfig yang dipakai'
