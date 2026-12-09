@@ -555,10 +555,12 @@ jobs:
       #       Droidspaces menambahkan konfigurasi di akhir defconfig.
       #       Pilihan "default" melewati step ini total (tetap musb-hdrc,
       #       tidak ada yang diubah).
-      #       Step ini HANYA menerapkan kedua file .patch, tanpa menyunting
-      #       defconfig sendiri.
       #       - sudah diterapkan (mis. branch susfs-2.4-usb0) -> dilewati
-      #       - patch 1 atau patch 2 tidak cocok -> gagalkan build
+      #       - patch 1 tidak cocok -> gagalkan build
+      #       - patch 2 tidak cocok (ada baris lain di ujung defconfig, mis.
+      #         blok Droidspaces di branch susfs-2.4-kpm-droidspace) ->
+      #         peringatan, lalu baris usb0 ditambahkan langsung (hanya
+      #         kalau belum ada)
       # ------------------------------------------------------------------
       - name: Integrasi USB (UDC usb0)
         if: ${{ (github.event.inputs.usb || 'default') == 'usb0' }}
@@ -568,6 +570,7 @@ jobs:
 
           LOG_FILE="${{ github.workspace }}/build.log"
           PATCH_DIR="${{ runner.temp }}/usb-patches"
+          DEFCONFIG="arch/arm64/configs/${{ github.event.inputs.defconfig || 'chopin_defconfig' }}"
 
           mkdir -p "$PATCH_DIR"
 
@@ -609,9 +612,22 @@ jobs:
             # 2) Defconfig
             download_patch 2-defconfig-chopin.patch
             if ! try_patch 2-defconfig-chopin.patch; then
-              echo "::error::Patch tidak bisa diterapkan (konflik / source berubah): 2-defconfig-chopin.patch"
-              patch -p1 --dry-run -f < "$PATCH_DIR/2-defconfig-chopin.patch" || true
-              exit 1
+              # Patch 2 hanya menambah 1 baris di AKHIR defconfig, jadi gagal
+              # cocok kalau branch sudah punya baris lain sesudah
+              # IP_NF_MATCH_RPFILTER (mis. blok Droidspaces di branch
+              # susfs-2.4-kpm-droidspace). Hasil yang dituju sama, jadi
+              # barisnya ditulis langsung (hanya kalau belum ada).
+              echo "::warning::2-defconfig-chopin.patch tidak cocok (ujung defconfig branch ini berbeda), baris usb0 ditambahkan langsung ke defconfig"
+              if [ ! -f "$DEFCONFIG" ]; then
+                echo "::error::Defconfig tidak ditemukan: $DEFCONFIG"
+                exit 1
+              fi
+              if ! grep -qx 'CONFIG_USB_MTU3_UDC_NAME="usb0"' "$DEFCONFIG"; then
+                sed -i '/^CONFIG_USB_MTU3_UDC_NAME=/d' "$DEFCONFIG"
+                if [ -n "$(tail -c1 "$DEFCONFIG")" ]; then echo >> "$DEFCONFIG"; fi
+                echo 'CONFIG_USB_MTU3_UDC_NAME="usb0"' >> "$DEFCONFIG"
+              fi
+              echo "CONFIG_USB_MTU3_UDC_NAME=\"usb0\" ada di $DEFCONFIG"
             fi
 
             echo "Integrasi USB selesai - UDC name: usb0"
@@ -1160,6 +1176,20 @@ jobs:
           # -gc31e35278ea8), jadi hasilnya tidak bergantung pada nilai
           # LOCALVERSION di defconfig. Diverifikasi lagi sesudah olddefconfig.
           "$SC" --file "$CFG" --set-str LOCALVERSION "$KERNEL_NAME"
+
+          # --- SUSFS otomatis mati kalau source kernel belum punya SUSFS ---
+          # Kconfig KernelSU/SukiSU memberi KSU_SUSFS "default y". Di branch
+          # tanpa SUSFS (tidak ada include/linux/susfs.h) opsi itu ikut
+          # menyala lewat olddefconfig, lalu compile gagal:
+          #   kernel_includes.h: fatal error: 'linux/susfs.h' file not found
+          # Branch yang memang punya SUSFS tidak tersentuh.
+          KSU_KCONFIG="$KERNEL_DIR/drivers/kernelsu/Kconfig"
+          if [ -f "$KSU_KCONFIG" ] \
+             && grep -qE '^config[[:space:]]+KSU_SUSFS[[:space:]]*$' "$KSU_KCONFIG" \
+             && [ ! -f "$KERNEL_DIR/include/linux/susfs.h" ]; then
+            echo "Source kernel tidak punya SUSFS (include/linux/susfs.h tidak ada): CONFIG_KSU_SUSFS dimatikan" | tee -a "$LOG_FILE"
+            "$SC" --file "$CFG" -d KSU_SUSFS
+          fi
 
           case "$LTO_MODE" in
             thin) "$SC" --file "$CFG" -e LTO_CLANG -e THINLTO ;;
