@@ -11,7 +11,7 @@ on:
       kernel_branch:
         description: 'Branch pada repositori source kernel di atas'
         required: false
-        default: 'chopin'
+        default: 'lineage-24.0'
         type: string
       defconfig:
         description: 'Defconfig yang dipakai'
@@ -727,25 +727,73 @@ jobs:
               sukisu)
                 echo "--- Setup SukiSU ---"
                 CLONE_OK=0
-                for attempt in 1 2 3; do
+
+                # Jalur 1: Shallow clone dari git.zako (utama)
+                for attempt in 1 2; do
                   rm -rf KernelSU
                   if GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=30 \
                     git clone --depth=1 --branch builtin --single-branch \
                     "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git" KernelSU; then
                     CLONE_OK=1
+                    echo "Berhasil clone SukiSU dari git.zako"
                     break
                   fi
-                  echo "Clone SukiSU percobaan ke-${attempt} lambat/gagal, mengulang..."
+                  echo "Clone SukiSU dari git.zako percobaan ke-${attempt} gagal, mengulang..."
                   sleep 3
                 done
 
+                # Jalur 2: Fallback arsip tarball dari git.zako (jika endpoint git-upload-pack HTTP 500)
                 if [ "$CLONE_OK" -ne 1 ]; then
-                  echo "::error::Gagal mengkloning SukiSU setelah 3 percobaan (server timeout)"
+                  echo "Mencoba unduh arsip tarball SukiSU dari git.zako..."
+                  rm -rf KernelSU /tmp/sukisu.tar.gz /tmp/sukisu_extract
+                  if curl -fLSs --retry 2 --retry-delay 3 --max-time 60 \
+                    "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/archive/builtin.tar.gz" \
+                    -o /tmp/sukisu.tar.gz; then
+                    mkdir -p /tmp/sukisu_extract
+                    if tar -xzf /tmp/sukisu.tar.gz -C /tmp/sukisu_extract; then
+                      EXTRACTED_DIR="$(find /tmp/sukisu_extract -mindepth 1 -maxdepth 1 -type d | head -n1)"
+                      if [ -n "$EXTRACTED_DIR" ] && [ -d "$EXTRACTED_DIR/kernel" ]; then
+                        mv "$EXTRACTED_DIR" KernelSU
+                        git -C KernelSU init -q -b builtin
+                        git -C KernelSU config user.email "builder@local"
+                        git -C KernelSU config user.name "builder"
+                        git -C KernelSU add -A
+                        git -C KernelSU commit -q -m "builtin"
+                        CLONE_OK=1
+                        echo "Berhasil mengambil SukiSU via arsip tarball git.zako"
+                      fi
+                    fi
+                  fi
+                  rm -rf /tmp/sukisu.tar.gz /tmp/sukisu_extract
+                fi
+
+                # Jalur 3: Fallback mirror GitHub (shallow clone --depth=1 agar tetap cepat)
+                if [ "$CLONE_OK" -ne 1 ]; then
+                  echo "::warning::Server git.zako sedang gangguan (HTTP 500/timeout), beralih ke mirror GitHub (shallow clone)..."
+                  rm -rf KernelSU
+                  if git clone --depth=1 --branch builtin --single-branch \
+                    "https://github.com/SukiSU-Ultra/SukiSU-Ultra.git" KernelSU; then
+                    CLONE_OK=1
+                    echo "Berhasil clone SukiSU dari mirror GitHub"
+                  fi
+                fi
+
+                if [ "$CLONE_OK" -ne 1 ]; then
+                  echo "::error::Gagal mengambil source SukiSU dari semua sumber (git.zako & GitHub)"
                   exit 1
                 fi
 
-                curl -fLSs --retry 3 --retry-delay 3 "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" -o /tmp/sukisu_setup.sh
-                sed -i 's/git clone /git clone --depth=1 /g' /tmp/sukisu_setup.sh
+                # Ambil setup.sh dari git.zako, fallback ke raw GitHub jika gagal
+                if ! curl -fLSs --retry 2 --retry-delay 3 --max-time 30 \
+                  "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" \
+                  -o /tmp/sukisu_setup.sh; then
+                  echo "Gagal unduh setup.sh dari git.zako, mengambil dari GitHub..."
+                  curl -fLSs --retry 3 --retry-delay 3 \
+                    "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" \
+                    -o /tmp/sukisu_setup.sh
+                fi
+
+                sed -i 's/git clone /git clone --depth=1 /g; s/git pull/git pull || true/g' /tmp/sukisu_setup.sh
                 bash /tmp/sukisu_setup.sh builtin
                 rm -f /tmp/sukisu_setup.sh
                 ;;
