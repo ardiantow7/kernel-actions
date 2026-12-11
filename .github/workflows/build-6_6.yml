@@ -1,0 +1,166 @@
+name: Build Kernel 6.6 MT6893
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Target
+        type: choice
+        options: [lyriq, chopin]
+        default: lyriq
+      kernel_repo:
+        description: Repo kernel
+        default: https://github.com/MotorolaMobilityLLC/kernel-mtk
+      kernel_ref:
+        description: Ref kernel
+        default: MMI-V1TLS35.73-60-3-14
+      modules_repo:
+        description: Repo device modules
+        default: https://github.com/MotorolaMobilityLLC/kernel-kernel_device_modules-6.6
+      modules_ref:
+        description: Ref device modules
+        default: MMI-V1TLS35.73-60-3-14
+      device_modules:
+        description: Device modules
+        type: boolean
+        default: true
+      clang_url:
+        description: URL clang
+        default: ''
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      ROOT: ${{ github.workspace }}/src
+      OUT: ${{ github.workspace }}/out
+      DIST: ${{ github.workspace }}/dist
+      CH: ${{ github.workspace }}/actions/chopin-6.6
+      TARGET: ${{ inputs.target }}
+      # Variabel yang biasanya diisi build.config MTK (build.config.mtk_kernel_device_modules)
+      KARGS: ARCH=arm64 LLVM=1 LLVM_IAS=1 KCONFIG_EXT_PREFIX=../kernel_device_modules-6.6/
+      DEVICE_MODULES_REL_DIR: ../kernel_device_modules-6.6
+      GKI_DEVICE_MODULES_REL_DIR: ../kernel_device_modules-6.6
+      DEVICE_MODULES_PATH: $(srctree)/$(DEVICE_MODULES_REL_DIR)
+      GKI_DEVICE_MODULES_PATH: $(srctree)/$(DEVICE_MODULES_REL_DIR)
+      DEVCIE_MODULES_INCLUDE: -I$(DEVICE_MODULES_PATH)/include
+      GKI_DEVCIE_MODULES_INCLUDE: -I$(DEVICE_MODULES_PATH)/include
+    steps:
+      - name: Kosongkan disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Checkout kernel-actions
+        uses: actions/checkout@v4
+        with:
+          path: actions
+
+      - name: Paket host
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev dwarves cpio lz4 device-tree-compiler kmod
+
+      - name: Ambil source
+        run: |
+          mkdir -p "$ROOT" "$OUT" "$DIST"
+          cd "$ROOT"
+          git clone -q --depth=1 -b "${{ inputs.kernel_ref }}" "${{ inputs.kernel_repo }}" kernel-6.6
+          git clone -q --depth=1 -b "${{ inputs.modules_ref }}" "${{ inputs.modules_repo }}" kernel_device_modules-6.6
+          sed -n 2,4p kernel-6.6/Makefile
+
+      - name: Clang r510928
+        run: |
+          mkdir -p "$HOME/clang" && cd "$HOME/clang"
+          for u in ${{ inputs.clang_url }} \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r510928.tar.gz \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android15-release/clang-r510928.tar.gz; do
+            echo "Coba: $u"
+            curl -fsSL --retry 3 "$u" | tar -xz && break
+          done
+          [ -x bin/clang ] || { echo "::error::clang r510928 tidak didapat, isi input URL clang"; exit 1; }
+          bin/clang --version | head -1
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+
+      - name: Susun .config
+        run: |
+          cd "$ROOT/kernel-6.6"
+          DM="$ROOT/kernel_device_modules-6.6"
+          make $KARGS O="$OUT" gki_defconfig
+          # Urutan sama dengan gen_build_config.py MTK: gki_defconfig -> mgk -> overlay platform -> sign -> overlay proyek
+          frags="$DM/arch/arm64/configs/mgk_64_k66_defconfig $DM/kernel/configs/mt6893_overlay.config $DM/kernel/configs/sign.config"
+          if [ "$TARGET" = lyriq ]; then
+            frags="$frags $DM/arch/arm64/configs/ext_config/moto-mgk_64_k66.config $DM/arch/arm64/configs/ext_config/moto-k6891v1_64_k66_d1180-lyriq.config"
+          else
+            frags="$frags $CH/chopin.config"
+          fi
+          (cd "$OUT" && bash "$ROOT/kernel-6.6/scripts/kconfig/merge_config.sh" -m .config $frags) > "$DIST/merge_config.log" 2>&1
+          # Kunci modul: pakai kunci yang dibuat otomatis oleh kernel
+          ./scripts/config --file "$OUT/.config" --set-str MODULE_SIG_KEY certs/signing_key.pem
+          make $KARGS O="$OUT" olddefconfig
+          make $KARGS O="$OUT" -s kernelrelease | tee "$DIST/kernelrelease.txt"
+
+      - name: Build Image.gz
+        run: |
+          cd "$ROOT/kernel-6.6"
+          make $KARGS O="$OUT" -j"$(nproc)" Image.gz modules > "$DIST/build-kernel.log" 2>&1 \
+            || { tail -80 "$DIST/build-kernel.log"; exit 1; }
+          ls -la "$OUT/arch/arm64/boot/Image.gz"
+
+      - name: DTB dan DTBO
+        run: |
+          DTS="$ROOT/kernel_device_modules-6.6/arch/arm64/boot/dts"
+          K="$ROOT/kernel-6.6"
+          mkdir -p "$DIST/dt"
+          dtsc() {
+            cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+              -I "$CH" -I "$ROOT/kernel_device_modules-6.6/include" -I "$DTS" -I "$DTS/mediatek" \
+              -I "$K/include" -I "$K/scripts/dtc/include-prefixes" -o "$2.pre" "$1"
+            dtc -q -@ -I dts -O dtb -o "$2" "$2.pre"
+            rm -f "$2.pre"
+          }
+          dtsc "$DTS/mediatek/mt6893.dts" "$DIST/dt/mt6893.dtb"
+          if [ "$TARGET" = chopin ]; then
+            dtsc "$CH/mt6891-chopin-overlay.dts" "$DIST/dt/chopin.dtbo"
+            # Gagal di sini berarti overlay tidak bisa diterapkan LK ke DTB 6.6
+            fdtoverlay -i "$DIST/dt/mt6893.dtb" -o "$DIST/dt/merged-check.dtb" "$DIST/dt/chopin.dtbo"
+            python3 - "$DIST/dt/chopin.dtbo" "$DIST/dtbo.img" <<'PY'
+          import struct, sys
+          blob = open(sys.argv[1], 'rb').read()
+          off = 64  # header 32 + 1 entri 32, format sama dengan dtbo chopin (id 0, page 2048)
+          img = struct.pack('>8I', 0xd7b7ab1e, off + len(blob), 32, 32, 1, 32, 2048, 0)
+          img += struct.pack('>8I', len(blob), off, 0, 0, 0, 0, 0, 0) + blob
+          open(sys.argv[2], 'wb').write(img)
+          PY
+          fi
+          ls -la "$DIST/dt"
+
+      - name: Build device modules
+        if: ${{ inputs.device_modules }}
+        run: |
+          cd "$ROOT/kernel-6.6"
+          make $KARGS O="$OUT" -j"$(nproc)" M="$ROOT/kernel_device_modules-6.6" modules > "$DIST/build-device-modules.log" 2>&1 \
+            || { tail -80 "$DIST/build-device-modules.log"; exit 1; }
+          (cd "$ROOT/kernel_device_modules-6.6" && find . -name '*.ko' | sort) > "$DIST/device-modules.txt"
+          echo "Jumlah modul: $(wc -l < "$DIST/device-modules.txt")"
+
+      - name: Kumpulkan hasil
+        if: always()
+        run: |
+          mkdir -p "$DIST"
+          cp -f "$OUT/arch/arm64/boot/Image.gz" "$DIST/" 2>/dev/null || true
+          cp -f "$OUT/.config" "$DIST/config-$TARGET" 2>/dev/null || true
+          (cd "$OUT" 2>/dev/null && find . -name '*.ko' | sort) > "$DIST/gki-modules.txt" || true
+          ls -la "$DIST"
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.target }}-6.6-${{ github.run_number }}
+          path: dist/
