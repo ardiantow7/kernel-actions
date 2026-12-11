@@ -1,0 +1,438 @@
+name: Menu Build Kernel 6.6 Chopin
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Target'
+        required: false
+        default: 'lyriq'
+        type: choice
+        options:
+          - lyriq
+          - chopin
+      kernel_repo:
+        description: 'Repo kernel'
+        required: false
+        default: 'https://github.com/MotorolaMobilityLLC/kernel-mtk'
+        type: string
+      kernel_ref:
+        description: 'Ref kernel'
+        required: false
+        default: 'MMI-V1TLS35.73-60-3-14'
+        type: string
+      modules_repo:
+        description: 'Repo device modules'
+        required: false
+        default: 'https://github.com/MotorolaMobilityLLC/kernel-kernel_device_modules-6.6'
+        type: string
+      modules_ref:
+        description: 'Ref device modules'
+        required: false
+        default: 'MMI-V1TLS35.73-60-3-14'
+        type: string
+      toolchain:
+        description: 'Toolchain'
+        required: false
+        default: 'aosp18'
+        type: choice
+        options:
+          - aosp18
+          - aosp20
+          - aosp22
+      lto_mode:
+        description: 'Mode LTO'
+        required: false
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - thin
+          - full
+      nama_kernel:
+        description: 'Nama kernel'
+        required: false
+        default: '-chopin'
+        type: string
+      device_modules:
+        description: 'Device modules'
+        required: false
+        type: boolean
+        default: true
+      clang_url:
+        description: 'URL clang'
+        required: false
+        default: ''
+        type: string
+      kbuild_build_host:
+        description: 'Host build'
+        required: false
+        default: ''
+        type: string
+      build_timezone:
+        description: 'Timezone build'
+        required: false
+        default: 'UTC'
+        type: string
+      kbuild_build_timestamp:
+        description: 'Timestamp build'
+        required: false
+        default: ''
+        type: string
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  ROOT: ${{ github.workspace }}/src
+  KERNEL_DIR: ${{ github.workspace }}/src/kernel-6.6
+  DM_DIR: ${{ github.workspace }}/src/kernel_device_modules-6.6
+  OUT_DIR: ${{ github.workspace }}/out
+  DIST: ${{ github.workspace }}/dist
+  TC_DIR: ${{ github.workspace }}/toolchain/clang
+  # File chopin (overlay DTS + fragment config) diambil dari repo build ini
+  CH: ${{ github.workspace }}/actions/chopin-6.6
+
+  # --- Sumber toolchain ---
+  AOSP_CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+  # aosp18 -> AOSP Clang r510928 (Clang 18.0.0), sama dengan stok Motorola 6.6.
+  #           Sudah tidak ada di branch main, jadi diambil dari commit
+  #           "Update clang-stable to r510928" yang masih menyimpannya.
+  AOSP_CLANG18_TAG: r510928
+  AOSP_CLANG18_COMMIT: 8d1c95e1855c241a61b34333b22c33ab56e1c006
+  # aosp20 -> AOSP Clang r547379 (Clang 20.0.0)
+  AOSP_CLANG20_TAG: r547379
+  # aosp22 -> AOSP Clang r596125 (Clang 22.0.2)
+  AOSP_CLANG22_TAG: r596125
+  CODELINARO_CLANG_ARCHIVE: https://git.codelinaro.org/clo/la/kernelplatform/prebuilts-master/clang/host/linux-x86/-/archive/aosp-new/main-kernel-2026/linux-x86-aosp-new-main-kernel-2026.tar.gz
+
+  # --- Variabel yang di build MTK biasanya diisi build.config.mtk_kernel_device_modules ---
+  KCONFIG_EXT_PREFIX: ../kernel_device_modules-6.6/
+  DEVICE_MODULES_REL_DIR: ../kernel_device_modules-6.6
+  GKI_DEVICE_MODULES_REL_DIR: ../kernel_device_modules-6.6
+  DEVICE_MODULES_PATH: $(srctree)/$(DEVICE_MODULES_REL_DIR)
+  GKI_DEVICE_MODULES_PATH: $(srctree)/$(DEVICE_MODULES_REL_DIR)
+  DEVCIE_MODULES_INCLUDE: -I$(DEVICE_MODULES_PATH)/include
+  GKI_DEVCIE_MODULES_INCLUDE: -I$(DEVICE_MODULES_PATH)/include
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350  # batas runner free 6 jam, beri margin
+
+    steps:
+      # ------------------------------------------------------------------
+      # 1. DISK, VALIDASI, CHECKOUT REPO BUILD
+      # ------------------------------------------------------------------
+      - name: Kosongkan disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Validasi nama kernel
+        env:
+          KERNEL_NAME: ${{ inputs.nama_kernel }}
+        run: |
+          if [[ ! "$KERNEL_NAME" =~ ^[A-Za-z0-9._+~@-]+$ ]]; then
+            echo "::error::Nama kernel tidak valid: '$KERNEL_NAME'. Hanya boleh huruf, angka, titik, underscore, plus, tilde, @ dan minus."
+            exit 1
+          fi
+
+      - name: Checkout repo build
+        uses: actions/checkout@v4
+        with:
+          path: actions
+
+      # ------------------------------------------------------------------
+      # 2. SWAP, DEPENDENCY, SUMBER KERNEL
+      # ------------------------------------------------------------------
+      - name: Setup swap tambahan
+        run: |
+          sudo fallocate -l 8G /swapfile_ci
+          sudo chmod 600 /swapfile_ci
+          sudo mkswap /swapfile_ci
+          sudo swapon /swapfile_ci
+          free -h
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex libssl-dev libfl-dev libelf-dev \
+            build-essential zip unzip curl git python3 \
+            python-is-python3 ccache llvm lld zstd \
+            dwarves device-tree-compiler cpio lz4 kmod
+
+      - name: Clone sumber kernel dan device modules
+        run: |
+          mkdir -p "$ROOT" "$OUT_DIR" "$DIST"
+          cd "$ROOT"
+          git clone --depth=1 --branch "${{ inputs.kernel_ref }}" "${{ inputs.kernel_repo }}" kernel-6.6
+          git clone --depth=1 --branch "${{ inputs.modules_ref }}" "${{ inputs.modules_repo }}" kernel_device_modules-6.6
+          sed -n 2,4p kernel-6.6/Makefile
+
+      # ------------------------------------------------------------------
+      # 3. TOOLCHAIN
+      # ------------------------------------------------------------------
+      - name: Tentukan versi toolchain
+        id: tcver
+        run: |
+          TOOLCHAIN="${{ inputs.toolchain }}"
+          case "$TOOLCHAIN" in
+            aosp18) VER="${AOSP_CLANG18_TAG}" ;;
+            aosp20) VER="${AOSP_CLANG20_TAG}" ;;
+            aosp22) VER="${AOSP_CLANG22_TAG}" ;;
+            *) echo "Toolchain tidak dikenali: $TOOLCHAIN"; exit 1 ;;
+          esac
+          echo "toolchain=${TOOLCHAIN}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache toolchain
+        id: cache-toolchain
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.TC_DIR }}
+          key: toolchain-${{ steps.tcver.outputs.toolchain }}-${{ steps.tcver.outputs.ver }}
+
+      - name: Download toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        env:
+          CLANG_URL_INPUT: ${{ inputs.clang_url }}
+        run: |
+          TOOLCHAIN="${{ steps.tcver.outputs.toolchain }}"
+          TAG="${{ steps.tcver.outputs.ver }}"
+          mkdir -p "$TC_DIR"
+
+          # Urutan sumber: (0) URL dari input, (1) commit lama khusus aosp18,
+          # (2) Google branch main, (3) Google branch mirror-goog-main-llvm-toolchain-source,
+          # (4) CodeLinaro. Isi arsip dinormalkan: cari bin/clang lalu jadikan
+          # induknya sebagai root toolchain (struktur Gitiles dan GitLab berbeda).
+          URLS=()
+          [ -n "$CLANG_URL_INPUT" ] && URLS+=("$CLANG_URL_INPUT")
+          [ "$TOOLCHAIN" = "aosp18" ] && URLS+=("${AOSP_CLANG_URL}/+archive/${AOSP_CLANG18_COMMIT}/clang-${TAG}.tar.gz")
+          URLS+=("${AOSP_CLANG_URL}/+archive/refs/heads/main/clang-${TAG}.tar.gz")
+          URLS+=("${AOSP_CLANG_URL}/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-${TAG}.tar.gz")
+          URLS+=("${CODELINARO_CLANG_ARCHIVE}?path=clang-${TAG}")
+
+          TMP_EXTRACT=/tmp/clang_extract
+          DL_OK=0
+          for URL in "${URLS[@]}"; do
+            echo "Mencoba: $URL"
+            rm -rf "$TMP_EXTRACT" /tmp/clang.tar
+            mkdir -p "$TMP_EXTRACT"
+            if curl -L --fail --retry 3 --retry-delay 5 "$URL" -o /tmp/clang.tar \
+               && tar -xf /tmp/clang.tar -C "$TMP_EXTRACT"; then
+              CLANG_BIN="$(find "$TMP_EXTRACT" -maxdepth 4 \( -type f -o -type l \) -path '*/bin/clang' | head -n1)"
+              if [ -n "$CLANG_BIN" ]; then
+                CLANG_ROOT="$(dirname "$(dirname "$CLANG_BIN")")"
+                rm -rf "$TC_DIR"
+                mv "$CLANG_ROOT" "$TC_DIR"
+                DL_OK=1
+                echo "Berhasil dari: $URL"
+                break
+              fi
+              echo "bin/clang tidak ditemukan di arsip, coba sumber berikutnya..."
+            else
+              echo "Gagal mengunduh/mengekstrak, coba sumber berikutnya..."
+            fi
+          done
+          rm -rf "$TMP_EXTRACT" /tmp/clang.tar
+          if [ "$DL_OK" != 1 ]; then
+            echo "::error::Semua sumber AOSP Clang ${TAG} gagal diunduh. Isi input 'URL clang' dengan arsip clang ${TAG} sendiri."
+            exit 1
+          fi
+
+      - name: Cache ccache
+        uses: actions/cache@v5
+        with:
+          path: ~/.ccache
+          key: ccache-k66-${{ steps.tcver.outputs.toolchain }}-${{ inputs.lto_mode }}-${{ inputs.target }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-k66-${{ steps.tcver.outputs.toolchain }}-${{ inputs.lto_mode }}-${{ inputs.target }}-
+
+      - name: Setup ccache
+        run: |
+          export CCACHE_DIR=~/.ccache
+          ccache -M 8G
+          ccache -z
+
+      - name: Setup toolchain PATH
+        run: echo "$TC_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain info
+        run: |
+          which clang
+          clang --version
+
+      # ------------------------------------------------------------------
+      # 4. BUILD KERNEL (config gaya MTK + Image.gz + modul GKI)
+      #    Urutan config sama dengan scripts/gen_build_config.py MTK:
+      #    gki_defconfig -> mgk_64_k66_defconfig -> overlay platform -> sign
+      #    -> overlay proyek (lyriq: fragment Moto, chopin: chopin.config).
+      #    KCFLAGS kustom (-march, -mno-outline) SENGAJA tidak dipakai dulu
+      #    supaya variabel bring-up 6.6 seminimal mungkin.
+      # ------------------------------------------------------------------
+      - name: Build kernel
+        id: build
+        env:
+          KERNEL_NAME: ${{ inputs.nama_kernel }}
+          TARGET: ${{ inputs.target }}
+          LTO_MODE: ${{ inputs.lto_mode }}
+          CUSTOM_HOST: ${{ inputs.kbuild_build_host }}
+          CUSTOM_TIMESTAMP: ${{ inputs.kbuild_build_timestamp }}
+          BUILD_TZ: ${{ inputs.build_timezone }}
+        run: |
+          START_TIME=$(date +%s)
+          echo "START_TIME=$START_TIME" >> "$GITHUB_ENV"
+          cd "$KERNEL_DIR"
+
+          if [ -z "$CUSTOM_HOST" ]; then
+            BUILD_USER="builder"; BUILD_HOST="ardiantowb"
+          elif [[ "$CUSTOM_HOST" == *"@"* ]]; then
+            BUILD_USER="${CUSTOM_HOST%%@*}"; BUILD_HOST="${CUSTOM_HOST#*@}"
+          else
+            BUILD_USER="builder"; BUILD_HOST="$CUSTOM_HOST"
+          fi
+          if [ -n "$CUSTOM_TIMESTAMP" ]; then
+            BUILD_TIMESTAMP="$CUSTOM_TIMESTAMP"
+          else
+            BUILD_TIMESTAMP="$(TZ="$BUILD_TZ" date '+%a %B %d %H:%M:%S %Z %Y')"
+          fi
+
+          TOOLCHAIN_ARGS=(
+            ARCH=arm64
+            CC="ccache clang"
+            HOSTCC="ccache clang"
+            HOSTCXX="ccache clang++"
+            LLVM=1
+            LLVM_IAS=1
+            KBUILD_BUILD_USER="$BUILD_USER"
+            KBUILD_BUILD_HOST="$BUILD_HOST"
+            KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
+            HOSTCFLAGS="-fuse-ld=lld"
+            HOSTLDFLAGS="-fuse-ld=lld"
+          )
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          echo "=== Target: $TARGET | Toolchain: ${{ steps.tcver.outputs.toolchain }} | LTO: $LTO_MODE | Host: ${BUILD_USER}@${BUILD_HOST} ===" | tee -a "$LOG_FILE"
+
+          # --- Config ---
+          make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" gki_defconfig 2>&1 | tee -a "$LOG_FILE"
+          frags="$DM_DIR/arch/arm64/configs/mgk_64_k66_defconfig $DM_DIR/kernel/configs/mt6893_overlay.config $DM_DIR/kernel/configs/sign.config"
+          if [ "$TARGET" = lyriq ]; then
+            frags="$frags $DM_DIR/arch/arm64/configs/ext_config/moto-mgk_64_k66.config $DM_DIR/arch/arm64/configs/ext_config/moto-k6891v1_64_k66_d1180-lyriq.config"
+          else
+            frags="$frags $CH/chopin.config"
+          fi
+          (cd "$OUT_DIR" && bash "$KERNEL_DIR/scripts/kconfig/merge_config.sh" -m .config $frags) 2>&1 | tee "$DIST/merge_config.log"
+
+          SC="$KERNEL_DIR/scripts/config"
+          CFG="$OUT_DIR/.config"
+          "$SC" --file "$CFG" --set-str LOCALVERSION "$KERNEL_NAME"
+          # Kunci modul: pakai kunci yang dibuat otomatis oleh kernel
+          "$SC" --file "$CFG" --set-str MODULE_SIG_KEY certs/signing_key.pem
+          # Di 6.6 LTO dipilih lewat choice Kconfig (bukan LTO= di make)
+          case "$LTO_MODE" in
+            none) "$SC" --file "$CFG" -e LTO_NONE -d LTO_CLANG_THIN -d LTO_CLANG_FULL ;;
+            thin) "$SC" --file "$CFG" -d LTO_NONE -e LTO_CLANG_THIN -d LTO_CLANG_FULL ;;
+            full) "$SC" --file "$CFG" -d LTO_NONE -d LTO_CLANG_THIN -e LTO_CLANG_FULL ;;
+            *) echo "::error::Mode LTO tidak dikenali: $LTO_MODE"; exit 1 ;;
+          esac
+          make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" olddefconfig 2>&1 | tee -a "$LOG_FILE"
+
+          echo "=== Verifikasi config ===" | tee -a "$LOG_FILE"
+          grep -E '^CONFIG_(LOCALVERSION|LTO_[A-Z_]+|CFI_CLANG|MODULE_SIG_KEY|PSTORE_(RAM|CONSOLE|COMPRESS)|DEVICE_MODULES_ALLOW_BUILTIN)[= ]' "$CFG" | tee -a "$LOG_FILE" || true
+          cp "$CFG" "$DIST/config-$TARGET"
+          make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" -s kernelrelease | tee "$DIST/kernelrelease.txt"
+
+          # --- Build ---
+          make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" -j"$(nproc)" Image.gz modules 2>&1 | tee -a "$LOG_FILE"
+          ls -la "$OUT_DIR/arch/arm64/boot/Image.gz"
+
+      # ------------------------------------------------------------------
+      # 5. DTB DAN DTBO
+      #    DTB dikompilasi manual (cpp + dtc) karena Makefile DTS repo
+      #    Motorola tidak mendaftarkan mt6893, dan overlay lyriq butuh
+      #    cust.dtsi hasil generator MTK yang tidak ada di repo.
+      #    Target lyriq: hanya mt6893.dtb. Target chopin: + overlay + dtbo.img.
+      # ------------------------------------------------------------------
+      - name: DTB dan DTBO
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          DTS="$DM_DIR/arch/arm64/boot/dts"
+          mkdir -p "$DIST/dt"
+          dtsc() {
+            cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+              -I "$CH" -I "$DM_DIR/include" -I "$DTS" -I "$DTS/mediatek" \
+              -I "$KERNEL_DIR/include" -I "$KERNEL_DIR/scripts/dtc/include-prefixes" \
+              -o "$2.pre" "$1"
+            dtc -q -@ -I dts -O dtb -o "$2" "$2.pre"
+            rm -f "$2.pre"
+          }
+          dtsc "$DTS/mediatek/mt6893.dts" "$DIST/dt/mt6893.dtb"
+          if [ "$TARGET" = chopin ]; then
+            dtsc "$CH/mt6891-chopin-overlay.dts" "$DIST/dt/chopin.dtbo"
+            # Gagal di sini berarti overlay tidak bisa diterapkan LK ke DTB 6.6
+            fdtoverlay -i "$DIST/dt/mt6893.dtb" -o "$DIST/dt/merged-check.dtb" "$DIST/dt/chopin.dtbo"
+            python3 - "$DIST/dt/chopin.dtbo" "$DIST/dtbo.img" <<'PY'
+          import struct, sys
+          blob = open(sys.argv[1], 'rb').read()
+          off = 64  # header 32 + 1 entri 32, format sama dengan dtbo chopin (id 0, page 2048)
+          img = struct.pack('>8I', 0xd7b7ab1e, off + len(blob), 32, 32, 1, 32, 2048, 0)
+          img += struct.pack('>8I', len(blob), off, 0, 0, 0, 0, 0, 0) + blob
+          open(sys.argv[2], 'wb').write(img)
+          PY
+          fi
+          ls -la "$DIST/dt"
+
+      # ------------------------------------------------------------------
+      # 6. DEVICE MODULES MTK (opsional, paling akhir supaya kegagalan di sini
+      #    tidak menghalangi Image.gz dan DTB)
+      # ------------------------------------------------------------------
+      - name: Build device modules
+        if: ${{ inputs.device_modules }}
+        run: |
+          cd "$KERNEL_DIR"
+          make O="$OUT_DIR" ARCH=arm64 CC="ccache clang" HOSTCC="ccache clang" HOSTCXX="ccache clang++" \
+            LLVM=1 LLVM_IAS=1 HOSTCFLAGS="-fuse-ld=lld" HOSTLDFLAGS="-fuse-ld=lld" \
+            -j"$(nproc)" M="$DM_DIR" modules 2>&1 | tee "$DIST/build-device-modules.log"
+          (cd "$DM_DIR" && find . -name '*.ko' | sort) > "$DIST/device-modules.txt"
+          echo "Jumlah modul: $(wc -l < "$DIST/device-modules.txt")"
+
+      # ------------------------------------------------------------------
+      # 7. HASIL, SUMMARY, UPLOAD
+      # ------------------------------------------------------------------
+      - name: Kumpulkan hasil
+        if: always()
+        run: |
+          mkdir -p "$DIST"
+          cp -f "$OUT_DIR/arch/arm64/boot/Image.gz" "$DIST/" 2>/dev/null || true
+          cp -f "${{ github.workspace }}/build.log" "$DIST/" 2>/dev/null || true
+          (cd "$OUT_DIR" 2>/dev/null && find . -name '*.ko' | sort) > "$DIST/gki-modules.txt" || true
+          ls -la "$DIST"
+
+      - name: Build summary
+        if: always()
+        run: |
+          END=$(date +%s); DUR=$(( END - ${START_TIME:-$END} ))
+          {
+            echo "### Build Kernel 6.6 (${{ inputs.target }})"
+            echo "| Item | Nilai |"
+            echo "|---|---|"
+            echo "| Kernel | $(cat "$DIST/kernelrelease.txt" 2>/dev/null || echo -) |"
+            echo "| Toolchain | ${{ inputs.toolchain }} ($(clang --version | head -1)) |"
+            echo "| LTO | ${{ inputs.lto_mode }} |"
+            echo "| Image.gz | $(du -h "$DIST/Image.gz" 2>/dev/null | cut -f1 || echo -) |"
+            echo "| Device modules | $(wc -l < "$DIST/device-modules.txt" 2>/dev/null || echo -) |"
+            echo "| Durasi | $(( DUR / 60 )) menit |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload hasil build
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.target }}-6.6-${{ github.run_number }}
+          path: dist/
+          if-no-files-found: ignore
