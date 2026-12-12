@@ -91,8 +91,6 @@ env:
   OUT_DIR: ${{ github.workspace }}/out
   DIST: ${{ github.workspace }}/dist
   TC_DIR: ${{ github.workspace }}/toolchain/clang
-  # File chopin (overlay DTS + fragment config) diambil dari repo build ini
-  CH: ${{ github.workspace }}/actions/chopin-6.6
 
   # --- Sumber toolchain ---
   AOSP_CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
@@ -144,16 +142,28 @@ jobs:
         with:
           path: actions
 
-      - name: Cek file chopin
-        if: ${{ inputs.target == 'chopin' }}
+      - name: Cari folder chopin
+        env:
+          TARGET: ${{ inputs.target }}
         run: |
-          for f in chopin.config mt6891-chopin-overlay.dts; do
-            if [ ! -f "$CH/$f" ]; then
-              echo "::error::File chopin-6.6/$f tidak ada di repo build. Taruh di folder chopin-6.6/ di root repo (sejajar dengan .github), bukan di .github/workflows/."
-              ls -R "${{ github.workspace }}/actions" | grep -E 'chopin' || true
-              exit 1
-            fi
+          # File chopin (overlay DTS + fragment config) dicari di root repo,
+          # lalu di .github/workflows/ sebagai cadangan.
+          W="${{ github.workspace }}/actions"
+          CH_DIR=""
+          for d in "$W/chopin-6.6" "$W/.github/workflows/chopin-6.6"; do
+            if [ -d "$d" ]; then CH_DIR="$d"; break; fi
           done
+          CH_DIR="${CH_DIR:-$W/chopin-6.6}"
+          echo "CH=$CH_DIR" >> "$GITHUB_ENV"
+          echo "Folder chopin: $CH_DIR"
+          if [ "$TARGET" = chopin ]; then
+            for f in chopin.config mt6891-chopin-overlay.dts; do
+              if [ ! -f "$CH_DIR/$f" ]; then
+                echo "::error::File $f tidak ditemukan di chopin-6.6/ (root repo) maupun .github/workflows/chopin-6.6/"
+                exit 1
+              fi
+            done
+          fi
 
       # ------------------------------------------------------------------
       # 2. SWAP, DEPENDENCY, SUMBER KERNEL
