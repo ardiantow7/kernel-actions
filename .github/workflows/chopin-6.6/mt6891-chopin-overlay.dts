@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Overlay POCO X3 GT (chopin) untuk kernel 6.6, dipasang LK di atas mt6893.dtb 6.6.
+ *
+ * Tahap 1: sengaja hampir kosong. Tujuannya hanya membuktikan LK chopin mau
+ * menerapkan overlay ke DTB 6.6 dan kernel 6.6 jalan sampai menulis log pstore.
+ * Region pstore (0x48090000) tidak perlu ditulis di sini: LK menambahkannya
+ * sendiri ke /reserved-memory (mblock-18-pstore) dan mengirim ramoops.* lewat cmdline.
+ *
+ * Tahap berikutnya: node board dipindah bertahap dari chopin-mt6891.dtsi (4.14),
+ * mulai dari regulator/charger, lalu panel dsi0, touch spi0, dst.
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@model {
+		target-path = "/";
+		__overlay__ {
+			model = "POCO X3 GT (chopin)";
+		};
+	};
+};
