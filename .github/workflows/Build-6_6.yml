@@ -144,6 +144,17 @@ jobs:
         with:
           path: actions
 
+      - name: Cek file chopin
+        if: ${{ inputs.target == 'chopin' }}
+        run: |
+          for f in chopin.config mt6891-chopin-overlay.dts; do
+            if [ ! -f "$CH/$f" ]; then
+              echo "::error::File chopin-6.6/$f tidak ada di repo build. Taruh di folder chopin-6.6/ di root repo (sejajar dengan .github), bukan di .github/workflows/."
+              ls -R "${{ github.workspace }}/actions" | grep -E 'chopin' || true
+              exit 1
+            fi
+          done
+
       # ------------------------------------------------------------------
       # 2. SWAP, DEPENDENCY, SUMBER KERNEL
       # ------------------------------------------------------------------
@@ -310,7 +321,7 @@ jobs:
             KBUILD_BUILD_USER="$BUILD_USER"
             KBUILD_BUILD_HOST="$BUILD_HOST"
             KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
-            HOSTCFLAGS="-fuse-ld=lld"
+            HOSTCFLAGS="-Wno-unused-command-line-argument"
             HOSTLDFLAGS="-fuse-ld=lld"
           )
 
@@ -344,11 +355,12 @@ jobs:
           echo "=== Verifikasi config ===" | tee -a "$LOG_FILE"
           grep -E '^CONFIG_(LOCALVERSION|LTO_[A-Z_]+|CFI_CLANG|MODULE_SIG_KEY|PSTORE_(RAM|CONSOLE|COMPRESS)|DEVICE_MODULES_ALLOW_BUILTIN)[= ]' "$CFG" | tee -a "$LOG_FILE" || true
           cp "$CFG" "$DIST/config-$TARGET"
-          make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" -s kernelrelease | tee "$DIST/kernelrelease.txt"
 
           # --- Build ---
           make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" -j"$(nproc)" Image.gz modules 2>&1 | tee -a "$LOG_FILE"
           ls -la "$OUT_DIR/arch/arm64/boot/Image.gz"
+          cp "$OUT_DIR/include/config/kernel.release" "$DIST/kernelrelease.txt"
+          echo "Kernel release: $(cat "$DIST/kernelrelease.txt")"
 
       # ------------------------------------------------------------------
       # 5. DTB DAN DTBO
@@ -396,7 +408,7 @@ jobs:
         run: |
           cd "$KERNEL_DIR"
           make O="$OUT_DIR" ARCH=arm64 CC="ccache clang" HOSTCC="ccache clang" HOSTCXX="ccache clang++" \
-            LLVM=1 LLVM_IAS=1 HOSTCFLAGS="-fuse-ld=lld" HOSTLDFLAGS="-fuse-ld=lld" \
+            LLVM=1 LLVM_IAS=1 HOSTCFLAGS="-Wno-unused-command-line-argument" HOSTLDFLAGS="-fuse-ld=lld" \
             -j"$(nproc)" M="$DM_DIR" modules 2>&1 | tee "$DIST/build-device-modules.log"
           (cd "$DM_DIR" && find . -name '*.ko' | sort) > "$DIST/device-modules.txt"
           echo "Jumlah modul: $(wc -l < "$DIST/device-modules.txt")"
