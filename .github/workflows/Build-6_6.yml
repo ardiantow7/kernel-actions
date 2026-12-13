@@ -88,7 +88,8 @@ env:
   ROOT: ${{ github.workspace }}/src
   KERNEL_DIR: ${{ github.workspace }}/src/kernel-6.6
   DM_DIR: ${{ github.workspace }}/src/kernel_device_modules-6.6
-  OUT_DIR: ${{ github.workspace }}/out
+  # Dalam: M= relatif ke source dibuat objek di $OUT_DIR/../kernel_device_modules-6.6, tetap di dalam out/
+  OUT_DIR: ${{ github.workspace }}/out/k66/kernel-6.6
   DIST: ${{ github.workspace }}/dist
   TC_DIR: ${{ github.workspace }}/toolchain/clang
 
@@ -419,10 +420,14 @@ jobs:
         if: ${{ inputs.device_modules }}
         run: |
           cd "$KERNEL_DIR"
+          # M harus RELATIF terhadap source kernel (seperti legacy_build.sh MTK). Dengan path absolut,
+          # Makefile MTK yang memakai -I$(srctree)/$(src) dan $(wildcard $(srctree)/$(src)/...)
+          # rusak: header trace tidak ketemu dan modul SoC (mis. mmqos-mt6893) terlewat diam-diam.
+          # -k: lanjutkan setelah error supaya satu run menampilkan semua kegagalan.
           make O="$OUT_DIR" ARCH=arm64 CC="ccache clang" HOSTCC="ccache clang" HOSTCXX="ccache clang++" \
             LLVM=1 LLVM_IAS=1 HOSTCFLAGS="-Wno-unused-command-line-argument -Wno-incompatible-pointer-types-discards-qualifiers" HOSTLDFLAGS="-fuse-ld=lld" \
-            -j"$(nproc)" M="$DM_DIR" modules 2>&1 | tee "$DIST/build-device-modules.log"
-          (cd "$DM_DIR" && find . -name '*.ko' | sort) > "$DIST/device-modules.txt"
+            -k -j"$(nproc)" M=../kernel_device_modules-6.6 modules 2>&1 | tee "$DIST/build-device-modules.log"
+          (cd "$OUT_DIR/../kernel_device_modules-6.6" && find . -name '*.ko' | sort) > "$DIST/device-modules.txt"
           echo "Jumlah modul: $(wc -l < "$DIST/device-modules.txt")"
 
       # ------------------------------------------------------------------
