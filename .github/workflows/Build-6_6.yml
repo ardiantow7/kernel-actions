@@ -116,7 +116,9 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Dipin ke 24.04: runner ubuntu-latest memakai glibc baru yang membuat libbpf 6.6 gagal compile
+    # (strchr() mengembalikan const char*). Jangan kembali ke ubuntu-latest untuk kernel 6.6.
+    runs-on: ubuntu-24.04
     timeout-minutes: 350  # batas runner free 6 jam, beri margin
 
     steps:
@@ -331,7 +333,7 @@ jobs:
             KBUILD_BUILD_USER="$BUILD_USER"
             KBUILD_BUILD_HOST="$BUILD_HOST"
             KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
-            HOSTCFLAGS="-Wno-unused-command-line-argument"
+            HOSTCFLAGS="-Wno-unused-command-line-argument -Wno-incompatible-pointer-types-discards-qualifiers"
             HOSTLDFLAGS="-fuse-ld=lld"
           )
 
@@ -418,7 +420,7 @@ jobs:
         run: |
           cd "$KERNEL_DIR"
           make O="$OUT_DIR" ARCH=arm64 CC="ccache clang" HOSTCC="ccache clang" HOSTCXX="ccache clang++" \
-            LLVM=1 LLVM_IAS=1 HOSTCFLAGS="-Wno-unused-command-line-argument" HOSTLDFLAGS="-fuse-ld=lld" \
+            LLVM=1 LLVM_IAS=1 HOSTCFLAGS="-Wno-unused-command-line-argument -Wno-incompatible-pointer-types-discards-qualifiers" HOSTLDFLAGS="-fuse-ld=lld" \
             -j"$(nproc)" M="$DM_DIR" modules 2>&1 | tee "$DIST/build-device-modules.log"
           (cd "$DM_DIR" && find . -name '*.ko' | sort) > "$DIST/device-modules.txt"
           echo "Jumlah modul: $(wc -l < "$DIST/device-modules.txt")"
