@@ -424,9 +424,10 @@ jobs:
           # Makefile MTK yang memakai -I$(srctree)/$(src) dan $(wildcard $(srctree)/$(src)/...)
           # rusak: header trace tidak ketemu dan modul SoC (mis. mmqos-mt6893) terlewat diam-diam.
           # -k: lanjutkan setelah error supaya satu run menampilkan semua kegagalan.
+          # KERNEL_SRC: dipakai Makefile MTK (mis. cross_sched: -I$(KERNEL_SRC)/drivers/vhost/), diisi build.sh MTK.
           make O="$OUT_DIR" ARCH=arm64 CC="ccache clang" HOSTCC="ccache clang" HOSTCXX="ccache clang++" \
             LLVM=1 LLVM_IAS=1 HOSTCFLAGS="-Wno-unused-command-line-argument -Wno-incompatible-pointer-types-discards-qualifiers" HOSTLDFLAGS="-fuse-ld=lld" \
-            -k -j"$(nproc)" M=../kernel_device_modules-6.6 modules 2>&1 | tee "$DIST/build-device-modules.log"
+            -k -j"$(nproc)" KERNEL_SRC="$KERNEL_DIR" M=../kernel_device_modules-6.6 modules 2>&1 | tee "$DIST/build-device-modules.log"
           (cd "$OUT_DIR/../kernel_device_modules-6.6" && find . -name '*.ko' | sort) > "$DIST/device-modules.txt"
           echo "Jumlah modul: $(wc -l < "$DIST/device-modules.txt")"
 
