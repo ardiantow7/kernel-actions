@@ -2,13 +2,13 @@
 /*
  * Overlay POCO X3 GT (chopin) untuk kernel 6.6, dipasang LK di atas mt6893.dtb 6.6.
  *
- * Tahap 1: sengaja hampir kosong. Tujuannya hanya membuktikan LK chopin mau
- * menerapkan overlay ke DTB 6.6 dan kernel 6.6 jalan sampai menulis log pstore.
- * Region pstore (0x48090000) tidak perlu ditulis di sini: LK menambahkannya
- * sendiri ke /reserved-memory (mblock-18-pstore) dan mengirim ramoops.* lewat cmdline.
+ * Tahap 1 (bring-up): hampir kosong. Isinya hanya identitas board dan framebuffer
+ * layar supaya log kernel terlihat di layar tanpa UART.
  *
- * Tahap berikutnya: node board dipindah bertahap dari chopin-mt6891.dtsi (4.14),
- * mulai dari regulator/charger, lalu panel dsi0, touch spi0, dst.
+ * Region pstore (0x48090000) tidak ditulis di sini: LK menambahkannya sendiri ke
+ * /reserved-memory (mblock-18-pstore) dan mengirim ramoops.* lewat cmdline.
+ *
+ * Tahap berikutnya: node board dipindah bertahap dari chopin-mt6891.dtsi (4.14).
  */
 /dts-v1/;
 /plugin/;
@@ -18,6 +18,26 @@
 		target-path = "/";
 		__overlay__ {
 			model = "POCO X3 GT (chopin)";
+		};
+	};
+
+	/*
+	 * Console layar: framebuffer yang sudah dinyalakan LK
+	 * (atag,videolfb-fb_base = 0x7e020000), 1080x2400 ARGB8888.
+	 * stride 4352 = lebar 1088 (rata 32) x 4 byte. Kalau teks di layar miring atau
+	 * bergeser, ganti stride menjadi 4320 (1080 x 4).
+	 */
+	fragment@fb {
+		target-path = "/";
+		__overlay__ {
+			framebuffer@7e020000 {
+				compatible = "simple-framebuffer";
+				reg = <0x0 0x7e020000 0x0 0xa00000>;
+				width = <1080>;
+				height = <2400>;
+				stride = <4352>;
+				format = "a8r8g8b8";
+			};
 		};
 	};
 };
