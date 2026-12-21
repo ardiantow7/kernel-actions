@@ -6,7 +6,7 @@ on:
       target:
         description: 'Target'
         required: false
-        default: 'lyriq'
+        default: 'chopin'
         type: choice
         options:
           - lyriq
@@ -29,7 +29,7 @@ on:
       modules_ref:
         description: 'Ref device modules'
         required: false
-        default: 'MMI-V1TLS35.73-60-3-14'
+        default: 'v2-MMI-V1TLS35.73-60-3-14'
         type: string
       toolchain:
         description: 'Toolchain'
@@ -129,7 +129,7 @@ jobs:
           fi
 
       - name: Checkout repo build
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           path: actions
 
