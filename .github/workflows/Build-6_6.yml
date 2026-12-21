@@ -486,6 +486,109 @@ jobs:
           all_mods = sorted(m for m in os.listdir(flat_dir) if m.endswith('.ko'))
           all_set = set(all_mods)
 
-          include_re = re.compile(
-              r'(ufs|cqhci|mt6893|mt6891|mt6359|mt6360|mt6315|mt6363|'
-              r'pwrap|spmi-mtk|scpsys|mtk-pm-domain|
+          inc_parts = [
+              r'ufs|cqhci|mt6893|mt6891|mt6359|mt6360|mt6315|mt6363',
+              r'pwrap|spmi-mtk|scpsys|mtk-pm-domain',
+              r'clk-mt|pinctrl-mt|pinctrl-paris',
+              r'phy-mtk-ufs|phy-mtk-tphy|mtk-regulator',
+              r'mt6359-regulator|mt6360-regulator|mtk-dvfsrc',
+              r'mtk-smi|mtk-iommu|mtk-wdt|mtk_wdt|mtk-timer',
+              r'mtk-systimer|mtk-mbox|mtk-tinysys|sspm|scp_ipi',
+              r'mtk-emi|dramc|cqdma|mtk-uart-apdma|dbgtop|aee_hangdet',
+          ]
+          exc_parts = [
+              r'camera|sensor|imgsys|isp|dip_|vcodec|vdec|venc|jpeg',
+              r'mali|gpufreq|audio|snd_|_snd|asoc|alsa|afe',
+              r'smartpa|aw88|tas25|tfa98|wlan|wifi|bluetooth',
+              r'bt_|btmtk|conninfra|consys|ccci|modem|nfc|st21',
+              r'goodix|focaltech|novatek|nvt_|fts_|vibrat|haptic|aw86',
+              r'charger|_chg|-chg|tcpc|flashlight|torch|leds-',
+              r'drm|disp|panel|lcm|apu|vpu|usb|xhci|musb|typec',
+              r'clk-mt6[0-7]|clk-mt8|clk-mt7|clk-mt68[0-8]',
+              r'pinctrl-mt6[0-7]|pinctrl-mt8|pinctrl-mt7|pinctrl-mt68[0-8]',
+          ]
+          include_re = re.compile('|'.join(inc_parts), re.I)
+          exclude_re = re.compile('|'.join(exc_parts), re.I)
+
+          seeds = [m for m in all_mods if include_re.search(m) and not exclude_re.search(m)]
+
+          visited, visiting, load_order, missing_deps = set(), set(), [], set()
+
+          def visit(m):
+              if m in visited or m in visiting:
+                  return
+              if m not in all_set:
+                  missing_deps.add(m)
+                  return
+              visiting.add(m)
+              for d in deps.get(m, []):
+                  visit(d)
+              visiting.remove(m)
+              visited.add(m)
+              load_order.append(m)
+
+          for m in seeds:
+              visit(m)
+
+          total_bytes = sum(os.path.getsize(os.path.join(flat_dir, m)) for m in load_order)
+
+          with open(out_load, 'w', encoding='utf-8') as f:
+              for m in load_order:
+                  f.write(m + '\n')
+
+          with open(out_info, 'w', encoding='utf-8') as f:
+              f.write(f"Total .ko terkumpul : {len(all_mods)}\n")
+              f.write(f"Seed boot modules   : {len(seeds)}\n")
+              f.write(f"Total dengan deps   : {len(load_order)}\n")
+              f.write(f"Ukuran total subset : {total_bytes / (1024 * 1024):.2f} MiB\n")
+              if missing_deps:
+                  f.write("Dependency hilang   :\n")
+                  for md in sorted(missing_deps):
+                      f.write(f"  - {md}\n")
+
+          print(open(out_info).read())
+          PY
+
+          (cd "$FLAT_DIR" && find . -maxdepth 1 -name '*.ko' -printf '%f\n' | sort) > "$DIST/collected-modules.txt"
+          cp -f "$FLAT_DIR/modules.load.boot-suggested" "$DIST/modules-boot-suggested.txt"
+          cp -f "$FLAT_DIR/modules.dep" "$DIST/modules.dep" 2>/dev/null || true
+
+          cp -a "$FLAT_DIR/." "$PACK_DIR/modules/"
+          tar -czf "$DIST/modules.tar.gz" -C "$PACK_DIR" modules
+          ls -lh "$DIST/modules.tar.gz"
+
+      - name: Kumpulkan hasil
+        if: always()
+        run: |
+          mkdir -p "$DIST"
+          cp -f "$OUT_DIR/arch/arm64/boot/Image.gz" "$DIST/" 2>/dev/null || true
+          cp -f "${{ github.workspace }}/build.log" "$DIST/" 2>/dev/null || true
+          (cd "$OUT_DIR" 2>/dev/null && find . -name '*.ko' | sort) > "$DIST/gki-modules.txt" || true
+          ls -la "$DIST"
+
+      - name: Build summary
+        if: always()
+        run: |
+          END=$(date +%s); DUR=$(( END - ${START_TIME:-$END} ))
+          {
+            echo "### Build Kernel 6.6 (${{ inputs.target }})"
+            echo "| Item | Nilai |"
+            echo "|---|---|"
+            echo "| Kernel | $(cat "$DIST/kernelrelease.txt" 2>/dev/null || echo -) |"
+            echo "| Toolchain | ${{ inputs.toolchain }} ($(clang --version | head -1)) |"
+            echo "| LTO | ${{ inputs.lto_mode }} |"
+            echo "| Image.gz | $(du -h "$DIST/Image.gz" 2>/dev/null | cut -f1 || echo -) |"
+            echo "| Device modules (.ko) | $(wc -l < "$DIST/device-modules.txt" 2>/dev/null || echo -) |"
+            echo "| Total modul terkumpul | $(wc -l < "$DIST/collected-modules.txt" 2>/dev/null || echo -) |"
+            echo "| Kandidat boot modul | $(wc -l < "$DIST/modules-boot-suggested.txt" 2>/dev/null || echo -) |"
+            echo "| modules.tar.gz | $(du -h "$DIST/modules.tar.gz" 2>/dev/null | cut -f1 || echo -) |"
+            echo "| Durasi | $(( DUR / 60 )) menit |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload hasil build
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.target }}-6.6-${{ github.run_number }}
+          path: dist/
+          if-no-files-found: ignore
