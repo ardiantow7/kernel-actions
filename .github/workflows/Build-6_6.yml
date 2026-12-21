@@ -24,7 +24,7 @@ on:
       modules_repo:
         description: 'Repo device modules'
         required: false
-        default: 'https://github.com/MotorolaMobilityLLC/kernel-kernel_device_modules-6.6'
+        default: 'https://github.com/ardiantow7/kernel-kernel_device_modules-6.6'
         type: string
       modules_ref:
         description: 'Ref device modules'
