@@ -38,12 +38,29 @@ on:
           - full
           - none
       nama_kernel:
-        description: 'Isi CONFIG_LOCALVERSION (akhiran versi kernel, mis. -Knight). Kosongkan untuk pakai default'
+        description: 'Nama kernel (default = tidak mengubah defconfig, custom = pakai isian di bawah)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - custom
+      nama_kernel_custom:
+        description: 'CONFIG_LOCALVERSION untuk "Defconfig yang dipakai" (hanya berlaku jika Nama kernel = custom)'
         required: false
         default: '-ga67e7cdde7cc'
         type: string
       build_type:
         description: 'Jenis build'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - ksu-next
+          - bakasu
+      curl_ksu:
+        description: 'Curl setup KSU saja, tanpa patch/config (hanya berlaku jika Jenis build = default)'
         required: false
         default: 'default'
         type: choice
@@ -113,6 +130,34 @@ jobs:
     timeout-minutes: 350  # batas runner free 6 jam, beri margin
 
     steps:
+      # ------------------------------------------------------------------
+      # 0. TENTUKAN KSU YANG DIPAKAI
+      #    build_type selain default -> curl_ksu DIPAKSA default, supaya
+      #    setup.sh tidak dijalankan dua kali. Aturan ini tidak menyebut
+      #    nama KSU tertentu, jadi otomatis berlaku untuk KSU baru.
+      #      curl_ksu -> nilai curl_ksu setelah aturan di atas
+      #      ksu_type -> KSU yang akhirnya ada di source (default = tanpa KSU)
+      # ------------------------------------------------------------------
+      - name: Tentukan KSU yang dipakai
+        id: ksu
+        run: |
+          BUILD_TYPE="${{ github.event.inputs.build_type || 'default' }}"
+          CURL_KSU="${{ github.event.inputs.curl_ksu || 'default' }}"
+
+          if [ "$BUILD_TYPE" != "default" ]; then
+            if [ "$CURL_KSU" != "default" ]; then
+              echo "::notice::curl_ksu=$CURL_KSU diabaikan karena build_type=$BUILD_TYPE"
+            fi
+            CURL_KSU="default"
+            KSU_TYPE="$BUILD_TYPE"
+          else
+            KSU_TYPE="$CURL_KSU"
+          fi
+
+          echo "build_type=$BUILD_TYPE | curl_ksu=$CURL_KSU | ksu_type=$KSU_TYPE"
+          echo "curl_ksu=$CURL_KSU" >> "$GITHUB_OUTPUT"
+          echo "ksu_type=$KSU_TYPE" >> "$GITHUB_OUTPUT"
+
       # ------------------------------------------------------------------
       # 1. CLONE SUMBER KERNEL
       #    Workflow ini terpisah dari repo kernel (ditaruh di repo build
@@ -403,6 +448,49 @@ jobs:
           EOF
 
       # ------------------------------------------------------------------
+      # 7.525. HELPER SETUP KSU
+      #        Dipakai bersama oleh step "Integrasi KSU" dan "Curl KSU",
+      #        jadi perintah curl tiap KSU cukup ditulis di sini saja.
+      # ------------------------------------------------------------------
+      - name: Siapkan helper setup KSU
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/setup_ksu.sh"
+          # Pemakaian (dari root source kernel): setup_ksu <jenis>
+          setup_ksu() {
+            local type="$1" dir
+
+            # Bersihkan sisa KSU sebelumnya supaya setup.sh selalu clone
+            # ulang dan membuat symlink baru.
+            rm -rf KernelSU KernelSU-Next drivers/kernelsu
+
+            case "$type" in
+              ksu-next)
+                echo "--- Setup KernelSU-Next (legacy) ---"
+                curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+                dir="KernelSU-Next"   # setup.sh KernelSU-Next clone ke folder ini
+                ;;
+              bakasu)
+                echo "--- Setup BakaSU ---"
+                curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash
+                dir="KernelSU"        # setup.sh BakaSU clone ke folder ini
+                ;;
+              *)
+                echo "::error::Jenis KSU tidak dikenali: $type"
+                exit 1
+                ;;
+            esac
+
+            if [ ! -d "$dir" ]; then
+              echo "::error::Folder $dir tidak ada setelah setup ($type)"
+              echo "Folder di root source kernel:"
+              ls -d -- */ 2>/dev/null || true
+              exit 1
+            fi
+            echo "Folder KSU terdeteksi: $dir"
+          }
+          EOF
+
+      # ------------------------------------------------------------------
       # 7.53. CONFIG LTO KE DEFCONFIG (selalu jalan, semua jenis build)
       #       Mode LTO dari input "lto_mode" ditulis ke defconfig yang
       #       DIPILIH di input "defconfig" (hanya file itu yang diubah),
@@ -481,9 +569,12 @@ jobs:
 
       # ------------------------------------------------------------------
       # 7.54. NAMA KERNEL (CONFIG_LOCALVERSION)
-      #       Input "nama_kernel" ditulis ke CONFIG_LOCALVERSION di defconfig
-      #       yang DIPILIH di input "defconfig". Default: -ga67e7cdde7cc
-      #       (dipakai juga kalau input dikosongkan).
+      #       Berlaku pada defconfig yang DIPILIH di input "defconfig".
+      #         default -> defconfig tidak diubah sama sekali (nilainya
+      #                    hanya dibaca untuk ringkasan build)
+      #         custom  -> CONFIG_LOCALVERSION diisi dari input
+      #                    "nama_kernel_custom" (default -ga67e7cdde7cc, dipakai juga
+      #                    kalau isian dikosongkan).
       #       - Kalau tidak diawali "-", "+" atau ".", otomatis diberi awalan
       #         "-" (mis. "Knight" -> "-Knight"), karena LOCALVERSION langsung
       #         ditempel ke versi kernel (4.19.xxx-Knight).
@@ -495,7 +586,8 @@ jobs:
       - name: Terapkan nama kernel (CONFIG_LOCALVERSION)
         working-directory: ${{ env.KERNEL_DIR }}
         env:
-          NAMA_KERNEL_INPUT: ${{ github.event.inputs.nama_kernel }}
+          NAMA_KERNEL_MODE: ${{ github.event.inputs.nama_kernel || 'default' }}
+          NAMA_KERNEL_CUSTOM: ${{ github.event.inputs.nama_kernel_custom }}
         run: |
           set -euo pipefail
 
@@ -507,25 +599,30 @@ jobs:
           source "$RUNNER_TEMP/apply_defconfig.sh"
 
           {
-            LOCALVERSION="${NAMA_KERNEL_INPUT:--ga67e7cdde7cc}"
-
-            if [[ ! "$LOCALVERSION" =~ ^[A-Za-z0-9._+-]+$ ]]; then
-              echo "::error::nama_kernel '$LOCALVERSION' tidak valid (hanya boleh huruf, angka, titik, underscore, plus, minus)"
-              exit 1
-            fi
-            if [[ ! "$LOCALVERSION" =~ ^[-+.] ]]; then
-              LOCALVERSION="-${LOCALVERSION}"
-            fi
-
-            echo "=== Nama kernel | CONFIG_LOCALVERSION=\"$LOCALVERSION\" ==="
-
             if [ ! -f "$DEFCONFIG_FILE" ]; then
               echo "::error::Defconfig tidak ditemukan: $DEFCONFIG_FILE (cek input defconfig)"
               exit 1
             fi
 
-            apply_defconfig_entries "$DEFCONFIG_FILE" "CONFIG_LOCALVERSION=\"${LOCALVERSION}\""
-            echo "KERNEL_NAME_FINAL=${LOCALVERSION}" >> "$GITHUB_ENV"
+            if [ "$NAMA_KERNEL_MODE" = "custom" ]; then
+              LOCALVERSION="${NAMA_KERNEL_CUSTOM:--ga67e7cdde7cc}"
+
+              if [[ ! "$LOCALVERSION" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+                echo "::error::Nama kernel '$LOCALVERSION' tidak valid (hanya boleh huruf, angka, titik, underscore, plus, minus)"
+                exit 1
+              fi
+              if [[ ! "$LOCALVERSION" =~ ^[-+.] ]]; then
+                LOCALVERSION="-${LOCALVERSION}"
+              fi
+
+              echo "=== Nama kernel (custom) | CONFIG_LOCALVERSION=\"$LOCALVERSION\" -> $DEFCONFIG_FILE ==="
+              apply_defconfig_entries "$DEFCONFIG_FILE" "CONFIG_LOCALVERSION=\"${LOCALVERSION}\""
+            else
+              LOCALVERSION="$(sed -n 's/^CONFIG_LOCALVERSION="\(.*\)"$/\1/p' "$DEFCONFIG_FILE" | tail -n1)"
+              echo "=== Nama kernel (default) | $DEFCONFIG_FILE tidak diubah ==="
+            fi
+
+            echo "KERNEL_NAME_FINAL=${LOCALVERSION:-(kosong)}" >> "$GITHUB_ENV"
           } 2>&1 | tee -a "$LOG_FILE"
 
       # ------------------------------------------------------------------
@@ -564,6 +661,8 @@ jobs:
 
           # shellcheck source=/dev/null
           source "$RUNNER_TEMP/apply_defconfig.sh"
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/setup_ksu.sh"
 
           # Unduh lalu terapkan satu patch. Urutan cek: sudah terpasang ->
           # lewati; bisa lewat git apply; kalau tidak, coba patch -p1; kalau
@@ -644,32 +743,33 @@ jobs:
             done
 
             # --- Setup KSU (dijalankan SETELAH semua patch diterapkan) ---
-            # Bersihkan sisa KSU sebelumnya (untuk semua jenis build) supaya
-            # setup.sh selalu clone ulang dan membuat symlink baru.
-            rm -rf KernelSU KernelSU-Next drivers/kernelsu
-
-            case "$BUILD_TYPE" in
-              ksu-next)
-                echo "--- Setup KernelSU-Next (legacy) ---"
-                curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
-                KSU_DIR="KernelSU-Next"   # setup.sh KernelSU-Next clone ke folder ini
-                ;;
-              bakasu)
-                echo "--- Setup BakaSU ---"
-                curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash
-                KSU_DIR="KernelSU"        # setup.sh BakaSU clone ke folder ini
-                ;;
-            esac
-
-            if [ ! -d "$KSU_DIR" ]; then
-              echo "::error::Folder $KSU_DIR tidak ada setelah setup ($BUILD_TYPE)"
-              echo "Folder di root source kernel:"
-              ls -d -- */ 2>/dev/null || true
-              exit 1
-            fi
-            echo "Folder KSU terdeteksi: $KSU_DIR"
+            setup_ksu "$BUILD_TYPE"
 
             echo "Integrasi KSU selesai - lanjut ke build kernel"
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
+      # 7.555. CURL KSU (hanya setup.sh, tanpa patch & tanpa ubah defconfig)
+      #        Jalan hanya jika curl_ksu efektif bukan default, artinya
+      #        build_type = default (lihat step "Tentukan KSU yang dipakai").
+      #        Hook & config KSU dianggap sudah ada di source kernel.
+      # ------------------------------------------------------------------
+      - name: Curl KSU
+        if: ${{ steps.ksu.outputs.curl_ksu != 'default' }}
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          CURL_KSU="${{ steps.ksu.outputs.curl_ksu }}"
+
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/setup_ksu.sh"
+
+          {
+            echo "=== Curl KSU | $CURL_KSU ==="
+            setup_ksu "$CURL_KSU"
+            echo "Curl KSU selesai - lanjut ke build kernel"
           } 2>&1 | tee -a "$LOG_FILE"
 
       # ------------------------------------------------------------------
@@ -824,7 +924,8 @@ jobs:
           # (flask.h, av_permissions.h) yang berada di $OUT_DIR/security/selinux
           # karena build memakai O=. Tambahkan include path ke sana supaya
           # ketemu walau Kbuild KSU tidak menambahkannya sendiri.
-          if [ "${{ github.event.inputs.build_type || 'default' }}" != "default" ]; then
+          KSU_TYPE="${{ steps.ksu.outputs.ksu_type }}"
+          if [ "$KSU_TYPE" != "default" ]; then
             CUSTOM_CFLAGS="$CUSTOM_CFLAGS -I$OUT_DIR/security/selinux"
           fi
 
@@ -886,23 +987,27 @@ jobs:
             echo "::warning::LTO full dipilih tetapi CONFIG_LTO_CLANG_THIN/CONFIG_THINLTO masih =y di .config" | tee -a "$LOG_FILE"
           fi
 
-          # Simbol KSU yang harus =y sesuai jenis build (sama dengan config
-          # yang ditambahkan di step Integrasi KSU).
+          # Simbol KSU yang harus =y. Untuk build_type, sama dengan config
+          # yang ditambahkan di step Integrasi KSU. Untuk curl_ksu, cukup
+          # cek CONFIG_KSU (defconfig tidak diubah, hanya peringatan).
           case "${{ github.event.inputs.build_type || 'default' }}" in
             ksu-next) KSU_SYMS="CONFIG_KSU" ;;
             bakasu)   KSU_SYMS="CONFIG_KSU CONFIG_KSU_MANUAL_HOOK" ;;
-            *)        KSU_SYMS="" ;;
+            *)
+              KSU_SYMS=""
+              if [ "$KSU_TYPE" != "default" ]; then KSU_SYMS="CONFIG_KSU"; fi
+              ;;
           esac
           for sym in $KSU_SYMS; do
             if ! grep -q "^${sym}=y" "$CFG"; then
-              echo "::warning::Jenis build '${{ github.event.inputs.build_type || 'default' }}' dipilih tetapi ${sym} bukan =y di .config (simbol tidak ada di Kconfig atau dependensi tidak terpenuhi)" | tee -a "$LOG_FILE"
+              echo "::warning::KSU '${KSU_TYPE}' dipakai tetapi ${sym} bukan =y di .config (simbol tidak ada di Kconfig atau dependensi tidak terpenuhi)" | tee -a "$LOG_FILE"
             fi
           done
           if [ "${{ github.event.inputs.nomount || 'tidak' }}" = "iya" ] && ! grep -q '^CONFIG_NOMOUNT=y' "$CFG"; then
             echo "::warning::NoMount dipilih tetapi CONFIG_NOMOUNT bukan =y di .config" | tee -a "$LOG_FILE"
           fi
 
-          # --- Pra-build drivers/kernelsu (hanya build_type bukan default) ---
+          # --- Pra-build drivers/kernelsu (hanya jika ada KSU) ---
           # Kbuild KernelSU-Next menyisipkan backport ke source kernel lewat
           # "sed -i" SAAT Kbuild-nya di-parse: fungsi can_umount/path_umount di
           # fs/namespace.c, deklarasinya di fs/internal.h, dan filter_count di
@@ -912,8 +1017,7 @@ jobs:
           # lolos atau gagal tergantung urutan kompilasi (whyred kebetulan
           # lolos, lavender kalah balapan). Membangun drivers/kernelsu/ lebih
           # dulu memaksa semua sed selesai SEBELUM file kernel lain dikompilasi.
-          BUILD_TYPE="${{ github.event.inputs.build_type || 'default' }}"
-          if [ "$BUILD_TYPE" != "default" ]; then
+          if [ "$KSU_TYPE" != "default" ]; then
             # Pra-build berjalan SEBELUM security/ dan init/ dikompilasi, jadi
             # header hasil generate yang dibutuhkan drivers/kernelsu belum ada:
             #   - security/selinux/flask.h & av_permissions.h (genheaders)
@@ -954,7 +1058,7 @@ jobs:
             # KernelSU-Next legacy butuh path_umount(); pastikan sed-nya benar-
             # benar menyisipkan fungsinya (sed diam-diam tidak melakukan apa
             # pun kalau anchor "static bool is_mnt_ns_file" tidak ada di source).
-            if [ "$BUILD_TYPE" = "ksu-next" ] && ! grep -q '^int path_umount' fs/namespace.c; then
+            if [ "$KSU_TYPE" = "ksu-next" ] && ! grep -q '^int path_umount' fs/namespace.c; then
               echo "::error::path_umount tidak ada di fs/namespace.c setelah Kbuild KSU-Next berjalan (anchor 'static bool is_mnt_ns_file' tidak ada di source ini?)" | tee -a "$LOG_FILE"
               exit 1
             fi
@@ -1129,10 +1233,11 @@ jobs:
             echo "| Kernel repo | \`${{ github.event.inputs.kernel_repo || 'https://github.com/kucingoranye/android_kernel_xiaomi_sdm660_419' }}\` |"
             echo "| Kernel branch | \`${{ github.event.inputs.kernel_branch || 'back' }}\` |"
             echo "| Defconfig | \`${{ steps.build.outputs.defconfig }}\` |"
-            echo "| Nama kernel (LOCALVERSION) | \`${{ env.KERNEL_NAME_FINAL }}\` |"
+            echo "| Nama kernel (LOCALVERSION) | \`${KERNEL_NAME_FINAL:-}\` |"
             echo "| Toolchain | \`${{ steps.build.outputs.toolchain }}\` |"
             echo "| Mode LTO | \`${{ steps.build.outputs.lto_mode }}\` |"
             echo "| Jenis build | \`${{ github.event.inputs.build_type || 'default' }}\` |"
+            echo "| Curl KSU | \`${{ steps.ksu.outputs.curl_ksu }}\` |"
             echo "| NoMount | \`${{ github.event.inputs.nomount || 'tidak' }}\` |"
             echo "| Build host | \`${{ steps.build.outputs.build_host }}\` |"
             echo "| Build timestamp | \`${{ steps.build.outputs.build_timestamp }}\` |"
