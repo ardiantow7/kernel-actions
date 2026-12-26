@@ -11,7 +11,7 @@ on:
       kernel_branch:
         description: 'Branch pada repositori source kernel di atas'
         required: false
-        default: 'cp-cfg'
+        default: 'cp-test'
         type: string
       defconfig:
         description: 'Defconfig yang dipakai'
@@ -30,16 +30,40 @@ on:
           - zyc14
           - neutron24
       lto_mode:
-        description: 'Mode LTO (none/thin/full)'
+        description: 'Mode LTO (thin/full = config LTO ditulis ke defconfig, none = config LTO tidak diubah)'
         required: false
-        default: 'none'
+        default: 'thin'
         type: choice
         options:
           - none
           - thin
           - full
+      nama_kernel:
+        description: 'Nama kernel (default = tidak mengubah defconfig, custom = pakai isian di bawah)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - custom
+      nama_kernel_custom:
+        description: 'CONFIG_LOCALVERSION untuk "Defconfig yang dipakai" (hanya berlaku jika Nama kernel = custom)'
+        required: false
+        default: '-ga67e7cdde7cc'
+        type: string
       build_type:
-        description: 'Jenis build'
+        description: 'Jenis build (menulis config KSU ke defconfig + menerapkan patch hook + setup KSU)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - bakasu
+          - sukisu
+          - kernelsu-next
+          - ksu-backslashxx
+      curl_ksu:
+        description: 'Curl setup KSU saja, tanpa patch/config (hanya berlaku jika Jenis build = default)'
         required: false
         default: 'default'
         type: choice
@@ -139,6 +163,10 @@ env:
   # (raw URL).
   PATCH_RAW_URL: https://raw.githubusercontent.com/ardiantow7/patch/main
 
+  # Sumber patch hook KSU ke source kernel (jenis build: bakasu-hook/,
+  # ksun-hook/) - diunduh dari repo kernel_patches milik sendiri.
+  HOOK_PATCH_RAW_URL: https://raw.githubusercontent.com/kucingoranye/kernel_patches/main
+
   # --- Sumber tiap toolchain ---
   # proton13 -> Proton Clang (kdrag0n), rilis terakhir = Clang 13.0.0 (20210522)
   PROTON_CLANG_REPO: https://github.com/kdrag0n/proton-clang
@@ -146,17 +174,16 @@ env:
   AOSP_CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
   AOSP_CLANG_TAG: r547379
   # aosp17   -> AOSP Clang r487747c (Clang 17.0.2, dipakai untuk rilis Android U) - default.
-  #             MLGO (ML-guided register allocation) dimatikan lewat flag
-  #             "-mllvm -regalloc-enable-advisor=default" saat build (lihat step
-  #             "Build kernel"). Versi ini sudah dihapus dari branch "main" upstream,
-  #             jadi diambil dari commit lama yang masih menyimpannya.
+  #             Flag pematian MLGO ("-mllvm -regalloc-enable-advisor=default")
+  #             tidak dipakai lagi. Versi ini sudah dihapus dari branch "main"
+  #             upstream, jadi diambil dari commit lama yang masih menyimpannya.
   AOSP_CLANG17_TAG: r487747c
   AOSP_CLANG17_COMMIT: 7f17fbadc9ee07a636afb6083bf84c481a7cc2ab
   # aosp22   -> AOSP Clang r596125 (Clang 22.0.2). Sumber utama: situs resmi
   #             Google (android.googlesource.com), dicoba dari branch "main" lalu
   #             branch "mirror-goog-main-llvm-toolchain-source". Kalau keduanya
-  #             gagal/error, otomatis fallback ke mirror CodeLinaro. MLGO dimatikan
-  #             sama seperti aosp20/aosp17.
+  #             gagal/error, otomatis fallback ke mirror CodeLinaro. Flag pematian
+  #             MLGO tidak dipakai (sama seperti aosp20/aosp17).
   AOSP_CLANG22_TAG: r596125
   CODELINARO_CLANG_ARCHIVE: https://git.codelinaro.org/clo/la/kernelplatform/prebuilts-master/clang/host/linux-x86/-/archive/aosp-new/main-kernel-2026/linux-x86-aosp-new-main-kernel-2026.tar.gz
   # zyc14    -> ZyC Clang 14.0.6 (build 20260619)
@@ -173,6 +200,34 @@ jobs:
 
     steps:
       # ------------------------------------------------------------------
+      # 0. TENTUKAN KSU YANG DIPAKAI
+      #    build_type selain default -> curl_ksu DIPAKSA default, supaya
+      #    setup.sh tidak dijalankan dua kali. Aturan ini tidak menyebut
+      #    nama KSU tertentu, jadi otomatis berlaku untuk KSU baru.
+      #      curl_ksu -> nilai curl_ksu setelah aturan di atas
+      #      ksu_type -> KSU yang akhirnya ada di source (default = tanpa KSU)
+      # ------------------------------------------------------------------
+      - name: Tentukan KSU yang dipakai
+        id: ksu
+        run: |
+          BUILD_TYPE="${{ github.event.inputs.build_type || 'default' }}"
+          CURL_KSU="${{ github.event.inputs.curl_ksu || 'default' }}"
+
+          if [ "$BUILD_TYPE" != "default" ]; then
+            if [ "$CURL_KSU" != "default" ]; then
+              echo "::notice::curl_ksu=$CURL_KSU diabaikan karena build_type=$BUILD_TYPE"
+            fi
+            CURL_KSU="default"
+            KSU_TYPE="$BUILD_TYPE"
+          else
+            KSU_TYPE="$CURL_KSU"
+          fi
+
+          echo "build_type=$BUILD_TYPE | curl_ksu=$CURL_KSU | ksu_type=$KSU_TYPE"
+          echo "curl_ksu=$CURL_KSU" >> "$GITHUB_OUTPUT"
+          echo "ksu_type=$KSU_TYPE" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------
       # 1. CLONE SUMBER KERNEL
       #    Workflow ini terpisah dari repo kernel (ditaruh di repo build
       #    khusus), jadi repo & branch kernel dipilih lewat input
@@ -182,7 +237,7 @@ jobs:
       - name: Clone sumber kernel
         run: |
           git clone --recursive --depth=1 -j "$(nproc)" \
-            --branch "${{ github.event.inputs.kernel_branch || 'cp-cfg' }}" \
+            --branch "${{ github.event.inputs.kernel_branch || 'cp-test' }}" \
             "${{ github.event.inputs.kernel_repo || 'https://github.com/kucingoranye/kernel_xiaomi_mt6893_419' }}" \
             "${{ env.KERNEL_DIR }}"
 
@@ -197,7 +252,7 @@ jobs:
       # ------------------------------------------------------------------
       - name: Setup swap tambahan
         run: |
-          LTO_MODE="${{ github.event.inputs.lto_mode || 'none' }}"
+          LTO_MODE="${{ github.event.inputs.lto_mode || 'thin' }}"
 
           if [ "$LTO_MODE" = "full" ]; then
             SWAP_SIZE="8G"
@@ -292,7 +347,7 @@ jobs:
               rm -f /tmp/clang.tar.gz
               ;;
             aosp17)
-              echo "Mengunduh AOSP Clang ${AOSP_CLANG17_TAG} (Clang 17.0.2, MLGO dimatikan saat build)..."
+              echo "Mengunduh AOSP Clang ${AOSP_CLANG17_TAG} (Clang 17.0.2)..."
               # Diambil dari commit lama (bukan "main") karena versi ini sudah
               # dihapus dari branch main upstream.
               curl -L --fail \
@@ -302,7 +357,7 @@ jobs:
               rm -f /tmp/clang.tar.gz
               ;;
             aosp22)
-              echo "Mengunduh AOSP Clang ${AOSP_CLANG22_TAG} (Clang 22.0.2, MLGO dimatikan saat build)..."
+              echo "Mengunduh AOSP Clang ${AOSP_CLANG22_TAG} (Clang 22.0.2)..."
               # Urutan sumber: (1) Google branch main, (2) Google branch
               # mirror-goog-main-llvm-toolchain-source, (3) CodeLinaro (fallback).
               # Isi arsip dinormalkan: cari bin/clang lalu jadikan induknya
@@ -362,9 +417,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/.ccache
-          key: ccache-chopin419-${{ steps.tcver.outputs.toolchain }}-${{ github.event.inputs.lto_mode || 'none' }}-${{ github.event.inputs.defconfig || 'chopin_defconfig' }}-${{ github.run_id }}
+          key: ccache-chopin419-${{ steps.tcver.outputs.toolchain }}-${{ github.event.inputs.lto_mode || 'thin' }}-${{ github.event.inputs.defconfig || 'chopin_defconfig' }}-${{ github.run_id }}
           restore-keys: |
-            ccache-chopin419-${{ steps.tcver.outputs.toolchain }}-${{ github.event.inputs.lto_mode || 'none' }}-${{ github.event.inputs.defconfig || 'chopin_defconfig' }}-
+            ccache-chopin419-${{ steps.tcver.outputs.toolchain }}-${{ github.event.inputs.lto_mode || 'thin' }}-${{ github.event.inputs.defconfig || 'chopin_defconfig' }}-
 
       - name: Setup ccache
         run: |
@@ -484,22 +539,295 @@ jobs:
           esac
 
       # ------------------------------------------------------------------
+      # 9.52. HELPER EDIT DEFCONFIG
+      #       Fungsi apply_defconfig_entries dipakai bersama oleh step LTO,
+      #       nama kernel dan KSU di bawah, supaya logika edit defconfig
+      #       cuma ada di satu tempat. Disimpan sebagai file di $RUNNER_TEMP
+      #       lalu di-source oleh step yang membutuhkan.
+      #       Idempotent: sudah ada persis -> lewati; ada tapi nilainya beda
+      #       ("# ... is not set" / =n / =y) atau baris ganda -> diganti jadi
+      #       satu baris final; belum ada -> ditambahkan di akhir file.
+      # ------------------------------------------------------------------
+      - name: Siapkan helper defconfig
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/apply_defconfig.sh"
+          # Pemakaian: apply_defconfig_entries <file_defconfig> <entry>...
+          # entry berformat "CONFIG_X=y" atau "# CONFIG_X is not set"
+          apply_defconfig_entries() {
+            local file="$1"; shift
+            local entry sym n_all n_exact
+
+            # Pastikan file diakhiri newline supaya baris baru tidak menempel
+            if [ -n "$(tail -c1 "$file")" ]; then echo >> "$file"; fi
+
+            for entry in "$@"; do
+              if [[ "$entry" =~ ^#\ (CONFIG_[A-Za-z0-9_]+)\ is\ not\ set$ ]]; then
+                sym="${BASH_REMATCH[1]}"
+              else
+                sym="${entry%%=*}"
+              fi
+              n_all=$(grep -cE "^(# )?${sym}([= ]|$)" "$file" || true)
+              n_exact=$(grep -cxF "$entry" "$file" || true)
+              if [ "$n_all" -eq 0 ]; then
+                echo "$entry" >> "$file"
+                echo "Ditambahkan: $entry"
+              elif [ "$n_all" -eq 1 ] && [ "$n_exact" -eq 1 ]; then
+                echo "Sudah ada, lewati: $entry"
+              else
+                # nilainya beda, atau ada baris ganda/bentrok untuk simbol
+                # yang sama: hapus semuanya lalu tulis satu baris final
+                sed -i -E "/^(# )?${sym}([= ].*)?$/d" "$file"
+                echo "$entry" >> "$file"
+                echo "Nilai diubah: $entry"
+              fi
+            done
+          }
+          EOF
+
+      # ------------------------------------------------------------------
+      # 9.521. HELPER PATCH
+      #        apply_patch      -> patch KSU (versi, hook-type, multi-manager,
+      #                            deteksi hook) dari $PATCH_RAW_URL
+      #        apply_hook_patch -> patch hook ke source kernel dari
+      #                            $HOOK_PATCH_RAW_URL (kernel_patches)
+      #        Idempotent: sudah diterapkan -> lewati; bisa diterapkan ->
+      #        terapkan; selain itu konflik, build digagalkan.
+      # ------------------------------------------------------------------
+      - name: Siapkan helper patch
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/apply_patch.sh"
+          PATCH_DIR="$RUNNER_TEMP/ksu-patches"
+
+          # Pemakaian: apply_patch_from <base_url> <path_relatif_di_repo_patch>
+          apply_patch_from() {
+            local base="$1" name="$2"
+            local file="$PATCH_DIR/${name//\//_}"
+            mkdir -p "$PATCH_DIR"
+            echo "Mengunduh patch: $base/$name"
+            if ! curl -fLSs "$base/$name" -o "$file"; then
+              echo "::error::Gagal mengunduh patch $name dari $base (pastikan file ada di repo patch)"
+              exit 1
+            fi
+            if patch -p1 -R --dry-run -s -f < "$file" >/dev/null 2>&1; then
+              echo "Sudah diterapkan, lewati: $name"
+              return 0
+            fi
+            if patch -p1 --dry-run -s -f < "$file" >/dev/null 2>&1; then
+              patch -p1 -s -f < "$file"
+              echo "Berhasil diterapkan: $name"
+              return 0
+            fi
+            echo "::error::Patch tidak bisa diterapkan (konflik / source berubah): $name"
+            patch -p1 --dry-run -f < "$file" || true
+            exit 1
+          }
+
+          apply_patch()      { apply_patch_from "$PATCH_RAW_URL" "$1"; }
+          apply_hook_patch() { apply_patch_from "$HOOK_PATCH_RAW_URL" "$1"; }
+          EOF
+
+      # ------------------------------------------------------------------
+      # 9.525. HELPER SETUP KSU
+      #        Dipakai bersama oleh step "Integrasi KSU" dan "Curl KSU",
+      #        jadi perintah curl tiap KSU cukup ditulis di sini saja.
+      #        Nama folder hasil setup berbeda per jenis: KernelSU-Next
+      #        membuat "KernelSU-Next/", yang lain membuat "KernelSU/".
+      # ------------------------------------------------------------------
+      - name: Siapkan helper setup KSU
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/setup_ksu.sh"
+          # Pemakaian (dari root source kernel): setup_ksu <jenis>
+          setup_ksu() {
+            local type="$1" dir
+
+            case "$type" in
+              bakasu)
+                echo "--- Setup BakaSU ---"
+                curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash
+                dir="KernelSU"
+                ;;
+              sukisu)
+                echo "--- Setup SukiSU ---"
+                curl -fLSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s builtin
+                dir="KernelSU"
+                ;;
+              kernelsu-next)
+                echo "--- Setup KernelSU-Next ---"
+                curl -fLSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+                dir="KernelSU-Next"
+                ;;
+              ksu-backslashxx)
+                echo "--- Setup KernelSU (backslashxx) ---"
+                curl -fLSs "https://raw.githubusercontent.com/backslashxx/KernelSU/refs/heads/master/kernel/setup.sh" | bash -s master
+                dir="KernelSU"
+                ;;
+              *)
+                echo "::error::Jenis KSU tidak dikenali: $type"
+                exit 1
+                ;;
+            esac
+
+            if [ ! -d "$dir" ]; then
+              echo "::error::Folder $dir tidak ada setelah setup ($type)"
+              echo "Folder di root source kernel:"
+              ls -d -- */ 2>/dev/null || true
+              exit 1
+            fi
+            echo "Folder KSU terdeteksi: $dir"
+          }
+          EOF
+
+      # ------------------------------------------------------------------
+      # 9.53. CONFIG LTO KE DEFCONFIG
+      #       Mode LTO dari input "lto_mode" ditulis ke defconfig yang
+      #       DIPILIH di input "defconfig" (hanya file itu yang diubah).
+      #         thin -> LTO_CLANG + LTO_CLANG_THIN + THINLTO aktif
+      #         full -> LTO_CLANG + LTO_CLANG_FULL aktif, thin dimatikan
+      #         none -> TIDAK mengubah apa pun (config LTO di defconfig
+      #                 dibiarkan apa adanya)
+      #       POLLY_CLANG dimatikan di thin dan full.
+      #       Output step ini dicatat ke build.log.
+      # ------------------------------------------------------------------
+      - name: Terapkan config LTO ke defconfig
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          LTO_MODE="${{ github.event.inputs.lto_mode || 'thin' }}"
+          DEFCONFIG_NAME="${{ github.event.inputs.defconfig || 'chopin_defconfig' }}"
+          DEFCONFIG_FILE="arch/arm64/configs/${DEFCONFIG_NAME}"
+
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/apply_defconfig.sh"
+
+          {
+            echo "=== LTO | mode=$LTO_MODE ==="
+
+            if [ "$LTO_MODE" = "none" ]; then
+              echo "LTO none: config LTO di $DEFCONFIG_FILE tidak diubah"
+              exit 0
+            fi
+
+            if [ ! -f "$DEFCONFIG_FILE" ]; then
+              echo "::error::Defconfig tidak ditemukan: $DEFCONFIG_FILE (cek input defconfig)"
+              exit 1
+            fi
+
+            case "$LTO_MODE" in
+              thin)
+                LTO_CONFIGS=(
+                  "CONFIG_LTO=y"
+                  "CONFIG_LTO_CLANG=y"
+                  "CONFIG_LTO_CLANG_THIN=y"
+                  "CONFIG_THINLTO=y"
+                  "# CONFIG_LTO_CLANG_FULL is not set"
+                  "# CONFIG_POLLY_CLANG is not set"
+                )
+                ;;
+              full)
+                LTO_CONFIGS=(
+                  "CONFIG_LTO=y"
+                  "CONFIG_LTO_CLANG=y"
+                  "# CONFIG_LTO_CLANG_THIN is not set"
+                  "# CONFIG_THINLTO is not set"
+                  "CONFIG_LTO_CLANG_FULL=y"
+                  "# CONFIG_POLLY_CLANG is not set"
+                )
+                ;;
+              *)
+                echo "::error::Mode LTO tidak dikenali: $LTO_MODE"
+                exit 1
+                ;;
+            esac
+
+            echo "--- Config LTO ($LTO_MODE) -> $DEFCONFIG_FILE ---"
+            apply_defconfig_entries "$DEFCONFIG_FILE" "${LTO_CONFIGS[@]}"
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
+      # 9.54. NAMA KERNEL (CONFIG_LOCALVERSION)
+      #       Berlaku pada defconfig yang DIPILIH di input "defconfig".
+      #         default -> defconfig tidak diubah sama sekali (nilainya
+      #                    hanya dibaca untuk ringkasan build)
+      #         custom  -> CONFIG_LOCALVERSION diisi dari input
+      #                    "nama_kernel_custom" (default -ga67e7cdde7cc,
+      #                    dipakai juga kalau isian dikosongkan).
+      #       - Kalau tidak diawali "-", "+" atau ".", otomatis diberi awalan
+      #         "-" (mis. "Knight" -> "-Knight"), karena LOCALVERSION langsung
+      #         ditempel ke versi kernel (4.19.xxx-Knight).
+      #       - Karakter yang diizinkan: huruf, angka, titik, underscore,
+      #         plus, minus (tanpa spasi/kutip supaya aman di defconfig).
+      #       - Kalau CONFIG_LOCALVERSION_AUTO=y di defconfig, git hash
+      #         (-g<hash>) tetap ditambahkan di belakang nama ini.
+      # ------------------------------------------------------------------
+      - name: Terapkan nama kernel (CONFIG_LOCALVERSION)
+        working-directory: ${{ env.KERNEL_DIR }}
+        env:
+          NAMA_KERNEL_MODE: ${{ github.event.inputs.nama_kernel || 'default' }}
+          NAMA_KERNEL_CUSTOM: ${{ github.event.inputs.nama_kernel_custom }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          DEFCONFIG_NAME="${{ github.event.inputs.defconfig || 'chopin_defconfig' }}"
+          DEFCONFIG_FILE="arch/arm64/configs/${DEFCONFIG_NAME}"
+
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/apply_defconfig.sh"
+
+          {
+            if [ ! -f "$DEFCONFIG_FILE" ]; then
+              echo "::error::Defconfig tidak ditemukan: $DEFCONFIG_FILE (cek input defconfig)"
+              exit 1
+            fi
+
+            if [ "$NAMA_KERNEL_MODE" = "custom" ]; then
+              LOCALVERSION="${NAMA_KERNEL_CUSTOM:--ga67e7cdde7cc}"
+
+              if [[ ! "$LOCALVERSION" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+                echo "::error::Nama kernel '$LOCALVERSION' tidak valid (hanya boleh huruf, angka, titik, underscore, plus, minus)"
+                exit 1
+              fi
+              if [[ ! "$LOCALVERSION" =~ ^[-+.] ]]; then
+                LOCALVERSION="-${LOCALVERSION}"
+              fi
+
+              echo "=== Nama kernel (custom) | CONFIG_LOCALVERSION=\"$LOCALVERSION\" -> $DEFCONFIG_FILE ==="
+              apply_defconfig_entries "$DEFCONFIG_FILE" "CONFIG_LOCALVERSION=\"${LOCALVERSION}\""
+            else
+              LOCALVERSION="$(sed -n 's/^CONFIG_LOCALVERSION="\(.*\)"$/\1/p' "$DEFCONFIG_FILE" | tail -n1)"
+              echo "=== Nama kernel (default) | $DEFCONFIG_FILE tidak diubah ==="
+            fi
+
+            echo "KERNEL_NAME_FINAL=${LOCALVERSION:-(kosong)}" >> "$GITHUB_ENV"
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
       # 9.55. INTEGRASI KSU (opsional, hanya jika build_type bukan default)
-      #       Urutan mengikuti menu:
-      #         setup KSU (sesuai jenis build) -> versi KSU -> hook type
-      #         -> KSU manager -> deteksi hook -> NoMount
-      #         -> (lanjut ke step Build kernel)
-      #       Jenis build yang tersedia:
-      #         bakasu          -> setup.sh BakaSU
-      #         sukisu          -> setup.sh SukiSU-Ultra (builtin)
-      #         kernelsu-next   -> setup.sh KernelSU-Next (legacy)
-      #         ksu-backslashxx -> setup.sh backslashxx/KernelSU (master)
-      #       Jika build_type = default, step ini dilewati total dan
-      #       kernel dibuild apa adanya sesuai konfigurasi kernel.
-      #       File .patch (versi KSU, hook-type, multi-manager,
-      #       ksun-hook-detect) diunduh dari $PATCH_RAW_URL, hanya yang
-      #       dipilih di menu. Semua patch dijalankan dari root source
-      #       kernel (-p1) setelah setup KSU membuat folder KernelSU/ (atau KernelSU-Next/).
+      #       Jenis build yang tersedia (urutan kerja sama untuk semuanya:
+      #       (1) config ditambahkan ke defconfig yang DIPILIH di input
+      #       "defconfig", (2) patch hook diterapkan ke source kernel,
+      #       (3) setup.sh dijalankan):
+      #         bakasu          -> config : CONFIG_KSU=y, CONFIG_KSU_MANUAL_HOOK=y,
+      #                                     # CONFIG_KALLSYMS_ALL is not set
+      #                            patch  : bakasu-hook/manual-hook-bakasu-4.19.patch
+      #                                     lalu bakasu-hook/static-symbol-bakasu-4.19-chopin.patch
+      #                                     (varian chopin; urutan ini dipertahankan)
+      #                            setup  : BakaSU (folder KernelSU/)
+      #         sukisu          -> config : CONFIG_KSU=y, # CONFIG_KALLSYMS_ALL is not set
+      #                            patch  : (belum ada patch hook di kernel_patches)
+      #                            setup  : SukiSU-Ultra builtin (folder KernelSU/)
+      #         kernelsu-next   -> config : CONFIG_KSU=y, # CONFIG_KALLSYMS_ALL is not set
+      #                            patch  : ksun-hook/manual-hook-ksun-4.19.patch
+      #                            setup  : KernelSU-Next legacy (folder KernelSU-Next/)
+      #         ksu-backslashxx -> config : CONFIG_KSU=y, # CONFIG_KALLSYMS_ALL is not set
+      #                            patch  : (belum ada patch hook di kernel_patches)
+      #                            setup  : backslashxx/KernelSU master (folder KernelSU/)
+      #       Daftar config/patch tiap jenis ada di array KSU_CONFIGS dan
+      #       KSU_PATCHES di bawah (path relatif terhadap $HOOK_PATCH_RAW_URL).
+      #       Opsi tambahan (versi KSU, hook type, manager, deteksi hook,
+      #       NoMount) diterapkan di step berikutnya.
       #       Output step ini ikut dicatat ke build.log supaya log tetap
       #       ter-upload walaupun step ini yang gagal.
       # ------------------------------------------------------------------
@@ -510,77 +838,154 @@ jobs:
           set -euo pipefail
 
           LOG_FILE="${{ github.workspace }}/build.log"
-          PATCH_DIR="${{ runner.temp }}/ksu-patches"
           BUILD_TYPE="${{ github.event.inputs.build_type || 'default' }}"
+          DEFCONFIG_NAME="${{ github.event.inputs.defconfig || 'chopin_defconfig' }}"
+          DEFCONFIG_FILE="arch/arm64/configs/${DEFCONFIG_NAME}"
+
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/apply_defconfig.sh"
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/apply_patch.sh"
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/setup_ksu.sh"
+
+          {
+            echo "=== KSU | build_type=$BUILD_TYPE ==="
+
+            # --- Config & patch per jenis build ---
+            # Daftar bisa ditambah/dikurangi di array KSU_CONFIGS / KSU_PATCHES.
+            case "$BUILD_TYPE" in
+              bakasu)
+                KSU_CONFIGS=(
+                  "CONFIG_KSU=y"
+                  "CONFIG_KSU_MANUAL_HOOK=y"
+                  "# CONFIG_KALLSYMS_ALL is not set"
+                )
+                KSU_PATCHES=(
+                  "bakasu-hook/manual-hook-bakasu-4.19.patch"
+                  "bakasu-hook/static-symbol-bakasu-4.19-chopin.patch"
+                )
+                ;;
+              sukisu)
+                KSU_CONFIGS=(
+                  "CONFIG_KSU=y"
+                  "# CONFIG_KALLSYMS_ALL is not set"
+                )
+                KSU_PATCHES=()
+                ;;
+              kernelsu-next)
+                KSU_CONFIGS=(
+                  "CONFIG_KSU=y"
+                  "# CONFIG_KALLSYMS_ALL is not set"
+                )
+                KSU_PATCHES=(
+                  "ksun-hook/manual-hook-ksun-4.19.patch"
+                )
+                ;;
+              ksu-backslashxx)
+                KSU_CONFIGS=(
+                  "CONFIG_KSU=y"
+                  "# CONFIG_KALLSYMS_ALL is not set"
+                )
+                KSU_PATCHES=()
+                ;;
+              *)
+                echo "::error::Jenis build tidak dikenali: $BUILD_TYPE"
+                exit 1
+                ;;
+            esac
+
+            # --- Tambahkan config KSU ke defconfig yang dipilih ---
+            if [ ! -f "$DEFCONFIG_FILE" ]; then
+              echo "::error::Defconfig tidak ditemukan: $DEFCONFIG_FILE (cek input defconfig)"
+              exit 1
+            fi
+
+            echo "--- Config KSU ($BUILD_TYPE) -> $DEFCONFIG_FILE ---"
+            apply_defconfig_entries "$DEFCONFIG_FILE" "${KSU_CONFIGS[@]}"
+
+            # --- Terapkan patch hook (SETELAH defconfig, SEBELUM setup.sh) ---
+            if [ "${#KSU_PATCHES[@]}" -eq 0 ]; then
+              echo "Tidak ada patch hook untuk $BUILD_TYPE (hanya config + setup)"
+            fi
+            for name in "${KSU_PATCHES[@]}"; do
+              apply_hook_patch "$name"
+            done
+
+            # --- Setup KSU (dijalankan SETELAH semua patch diterapkan) ---
+            setup_ksu "$BUILD_TYPE"
+
+            echo "Integrasi KSU selesai"
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
+      # 9.555. CURL KSU (hanya setup.sh, tanpa patch hook & tanpa ubah defconfig)
+      #        Jalan hanya jika curl_ksu efektif bukan default, artinya
+      #        build_type = default (lihat step "Tentukan KSU yang dipakai").
+      #        Hook & config KSU dianggap sudah ada di source kernel.
+      # ------------------------------------------------------------------
+      - name: Curl KSU
+        if: ${{ steps.ksu.outputs.curl_ksu != 'default' }}
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          CURL_KSU="${{ steps.ksu.outputs.curl_ksu }}"
+
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/setup_ksu.sh"
+
+          {
+            echo "=== Curl KSU | $CURL_KSU ==="
+            setup_ksu "$CURL_KSU"
+            echo "Curl KSU selesai"
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
+      # 9.56. OPSI TAMBAHAN KSU (versi KSU, hook type, KSU manager, deteksi
+      #       hook, NoMount)
+      #       Jalan setelah KSU ada di source, baik lewat "Jenis build"
+      #       maupun "Curl KSU" (ksu_type != default). Urutan mengikuti menu:
+      #         versi KSU -> hook type -> KSU manager -> deteksi hook
+      #         -> NoMount -> (lanjut ke step Build kernel)
+      #       File .patch diunduh dari $PATCH_RAW_URL, hanya yang dipilih di
+      #       menu, dan dijalankan dari root source kernel (-p1) setelah
+      #       setup KSU membuat folder KernelSU/ (atau KernelSU-Next/).
+      #       Kalau semua pilihan default dan NoMount = tidak, step ini
+      #       tidak mengubah apa pun.
+      #       Output step ini ikut dicatat ke build.log.
+      # ------------------------------------------------------------------
+      - name: Opsi tambahan KSU
+        if: ${{ steps.ksu.outputs.ksu_type != 'default' }}
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          KSU_TYPE="${{ steps.ksu.outputs.ksu_type }}"
           KSU_VERSION="${{ github.event.inputs.ksu_version || 'default' }}"
           HOOK_TYPE="${{ github.event.inputs.hook_type || 'default' }}"
           KSU_MANAGER="${{ github.event.inputs.ksu_manager || 'default' }}"
           HOOK_DETECT="${{ github.event.inputs.hook_detect || 'default' }}"
           NOMOUNT="${{ github.event.inputs.nomount || 'tidak' }}"
 
-          mkdir -p "$PATCH_DIR"
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/apply_patch.sh"
 
           {
-            echo "=== KSU | build_type=$BUILD_TYPE | ksu_version=$KSU_VERSION | hook_type=$HOOK_TYPE | ksu_manager=$KSU_MANAGER | hook_detect=$HOOK_DETECT | nomount=$NOMOUNT ==="
+            echo "=== Opsi KSU | ksu_type=$KSU_TYPE | ksu_version=$KSU_VERSION | hook_type=$HOOK_TYPE | ksu_manager=$KSU_MANAGER | hook_detect=$HOOK_DETECT | nomount=$NOMOUNT ==="
 
-            # Terapkan 1 patch (idempotent). Argumen boleh berupa path
-            # relatif di repo patch (misal "ksun/kbuild-ksun.patch"):
-            #   - sudah diterapkan -> lewati
-            #   - bisa diterapkan  -> terapkan
-            #   - selain itu       -> konflik, gagalkan build
-            apply_patch() {
-              local name="$1"
-              local file="$PATCH_DIR/${name//\//_}"
-              echo "Mengunduh patch: $PATCH_RAW_URL/$name"
-              if ! curl -fLSs "$PATCH_RAW_URL/$name" -o "$file"; then
-                echo "::error::Gagal mengunduh patch $name dari $PATCH_RAW_URL (pastikan file ada di repo patch)"
-                exit 1
-              fi
-              if patch -p1 -R --dry-run -s -f < "$file" >/dev/null 2>&1; then
-                echo "Sudah diterapkan, lewati: $name"
-                return 0
-              fi
-              if patch -p1 --dry-run -s -f < "$file" >/dev/null 2>&1; then
-                patch -p1 -s -f < "$file"
-                echo "Berhasil diterapkan: $name"
-                return 0
-              fi
-              echo "::error::Patch tidak bisa diterapkan (konflik / source berubah): $name"
-              patch -p1 --dry-run -f < "$file" || true
-              exit 1
-            }
-
-            # 0) Setup KSU (dijalankan sebelum build, sebelum patch apa pun)
-            case "$BUILD_TYPE" in
-              bakasu)
-                echo "--- Setup BakaSU ---"
-                curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash
-                ;;
-              sukisu)
-                echo "--- Setup SukiSU ---"
-                curl -fLSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s builtin
-                ;;
-              kernelsu-next)
-                echo "--- Setup KernelSU-Next ---"
-                curl -fLSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
-                ;;
-              ksu-backslashxx)
-                echo "--- Setup KernelSU (backslashxx) ---"
-                curl -fLSs "https://raw.githubusercontent.com/backslashxx/KernelSU/refs/heads/master/kernel/setup.sh" | bash -s master
-                ;;
-              *) echo "::error::Jenis build tidak dikenali: $BUILD_TYPE"; exit 1 ;;
-            esac
-
-            # Nama folder hasil setup berbeda per jenis build: KernelSU-Next
+            # Nama folder hasil setup berbeda per jenis KSU: KernelSU-Next
             # membuat "KernelSU-Next/", sedangkan yang lain membuat "KernelSU/".
             # (patch di ksun/*.patch memang menarget KernelSU-Next/kernel/...)
-            case "$BUILD_TYPE" in
+            case "$KSU_TYPE" in
               kernelsu-next) KSU_DIR="KernelSU-Next" ;;
               *)             KSU_DIR="KernelSU" ;;
             esac
 
             if [ ! -d "$KSU_DIR" ]; then
-              echo "::error::Folder $KSU_DIR tidak ada setelah setup ($BUILD_TYPE) - patch tidak bisa diterapkan"
+              echo "::error::Folder $KSU_DIR tidak ada setelah setup ($KSU_TYPE) - patch tidak bisa diterapkan"
               echo "Folder di root source kernel:"
               ls -d -- */ 2>/dev/null || true
               exit 1
@@ -629,7 +1034,7 @@ jobs:
               *) echo "::error::Pilihan NoMount tidak dikenali: $NOMOUNT"; exit 1 ;;
             esac
 
-            echo "Integrasi KSU selesai - lanjut ke build kernel"
+            echo "Opsi tambahan KSU selesai - lanjut ke build kernel"
           } 2>&1 | tee -a "$LOG_FILE"
 
       # ------------------------------------------------------------------
@@ -642,7 +1047,7 @@ jobs:
           # Format: chopin-{nama branch kernel}-{nomor build}
           # Slash di nama branch diganti "-" karena nama artifact tidak
           # boleh mengandung "/".
-          BRANCH_NAME="${{ github.event.inputs.kernel_branch || 'cp-cfg' }}"
+          BRANCH_NAME="${{ github.event.inputs.kernel_branch || 'cp-test' }}"
           BRANCH_SAFE="${BRANCH_NAME//\//-}"
           echo "artifact_name=chopin-${BRANCH_SAFE}-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
           # Nama zip .config (dan nama file di dalamnya): config-{nomor build}-{nama branch}-chopin
@@ -660,7 +1065,7 @@ jobs:
           mkdir -p "$OUT_DIR"
 
           DEFCONFIG="${{ github.event.inputs.defconfig || 'chopin_defconfig' }}"
-          LTO_MODE="${{ github.event.inputs.lto_mode || 'none' }}"
+          LTO_MODE="${{ github.event.inputs.lto_mode || 'thin' }}"
           TOOLCHAIN="${{ steps.tcver.outputs.toolchain }}"
 
           # --- Host & timestamp build (custom, default timezone UTC) ---
@@ -693,17 +1098,6 @@ jobs:
           # Nama source "mt6893" (Dimensity 1200, cluster 1+3+4) memakai core
           # CPU yang sama, jadi flag ini tetap valid.
           CUSTOM_CFLAGS="-march=armv8.2-a -mno-outline -mno-outline-atomics"
-
-          # AOSP Clang (r487747c / r547379 / r596125) menyertakan model MLGO
-          # (machine-learning guided optimization) untuk alokasi register,
-          # dilatih dari artefak userspace - belum tentu cocok untuk kode
-          # kernel. Matikan lewat -mllvm agar kembali ke heuristic register
-          # allocator bawaan LLVM.
-          case "$TOOLCHAIN" in
-            aosp17|aosp20|aosp22)
-              CUSTOM_CFLAGS="$CUSTOM_CFLAGS -mllvm -regalloc-enable-advisor=default"
-              ;;
-          esac
 
           TOOLCHAIN_ARGS=(
             ARCH=arm64
@@ -741,43 +1135,51 @@ jobs:
           # --- Generate defconfig ---
           make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" "$DEFCONFIG" 2>&1 | tee -a "$LOG_FILE"
 
-          # --- Terapkan mode LTO ke .config ---
-          # Di kernel 4.14/4.19 LTO dipilih lewat Kconfig (bukan variabel make
-          # LTO=), jadi .config hasil defconfig diubah dengan scripts/config
-          # lalu di-resolve ulang dengan olddefconfig:
-          #   thin -> LTO_CLANG=y, THINLTO=y
-          #   full -> LTO_CLANG=y, THINLTO tidak aktif
-          #   none -> LTO_CLANG mati (CFI_CLANG ikut dimatikan karena CFI
-          #           butuh LTO)
-          SC="$KERNEL_DIR/scripts/config"
+          # --- Cek hasil config di .config ---
+          # Config LTO (thin/full) dan KSU sudah ditulis ke defconfig oleh
+          # step sebelumnya, jadi .config hasil defconfig di atas sudah
+          # membawanya. LTO none tidak mengubah apa pun, jadi tidak dicek.
           CFG="$OUT_DIR/.config"
+
+          echo "--- Konfigurasi LTO/CFI/SCS hasil akhir ---" | tee -a "$LOG_FILE"
+          grep -E '^(# )?CONFIG_(LTO|LTO_CLANG|THINLTO|CFI_CLANG|CFI_PERMISSIVE|SHADOW_CALL_STACK)[= ]' "$CFG" | tee -a "$LOG_FILE" || true
+
+          # Pastikan hasilnya benar-benar sesuai pilihan (kalau nama simbol
+          # Kconfig di tree ini beda atau dependensinya tidak terpenuhi,
+          # build berhenti di sini - bukan diam-diam jalan dengan mode LTO
+          # yang salah).
+          LTO_OK=1
           case "$LTO_MODE" in
-            thin) "$SC" --file "$CFG" -e LTO_CLANG -e THINLTO ;;
-            full) "$SC" --file "$CFG" -e LTO_CLANG -d THINLTO ;;
-            none) "$SC" --file "$CFG" -d LTO_CLANG -d THINLTO -d CFI_CLANG -d CFI_PERMISSIVE ;;
+            thin) { grep -q '^CONFIG_LTO_CLANG=y' "$CFG" && grep -q '^CONFIG_THINLTO=y' "$CFG"; } || LTO_OK=0 ;;
+            full) { grep -q '^CONFIG_LTO_CLANG=y' "$CFG" && ! grep -q '^CONFIG_THINLTO=y' "$CFG"; } || LTO_OK=0 ;;
+            none) ;;
             *)
               echo "::error::Mode LTO tidak dikenali: $LTO_MODE"
               exit 1
               ;;
           esac
-          make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" olddefconfig 2>&1 | tee -a "$LOG_FILE"
-
-          echo "--- Konfigurasi LTO/CFI/SCS hasil akhir ---" | tee -a "$LOG_FILE"
-          grep -E '^(# )?CONFIG_(LTO_CLANG|THINLTO|CFI_CLANG|CFI_PERMISSIVE|SHADOW_CALL_STACK)[= ]' "$CFG" | tee -a "$LOG_FILE" || true
-
-          # Pastikan hasilnya benar-benar sesuai pilihan (kalau nama simbol
-          # Kconfig di tree ini beda, build berhenti di sini - bukan diam-diam
-          # jalan dengan mode LTO yang salah).
-          LTO_OK=1
-          case "$LTO_MODE" in
-            thin) { grep -q '^CONFIG_LTO_CLANG=y' "$CFG" && grep -q '^CONFIG_THINLTO=y' "$CFG"; } || LTO_OK=0 ;;
-            full) { grep -q '^CONFIG_LTO_CLANG=y' "$CFG" && ! grep -q '^CONFIG_THINLTO=y' "$CFG"; } || LTO_OK=0 ;;
-            none) ! grep -q '^CONFIG_LTO_CLANG=y' "$CFG" || LTO_OK=0 ;;
-          esac
           if [ "$LTO_OK" != 1 ]; then
             echo "::error::Mode LTO '$LTO_MODE' gagal diterapkan ke .config (cek simbol LTO_CLANG/THINLTO di Kconfig tree ini, lihat log di atas)"
             exit 1
           fi
+
+          # Simbol KSU yang harus =y (hanya peringatan, build lanjut).
+          KSU_TYPE="${{ steps.ksu.outputs.ksu_type }}"
+          case "${{ github.event.inputs.build_type || 'default' }}" in
+            bakasu) KSU_SYMS="CONFIG_KSU CONFIG_KSU_MANUAL_HOOK" ;;
+            *)
+              KSU_SYMS=""
+              if [ "$KSU_TYPE" != "default" ]; then KSU_SYMS="CONFIG_KSU"; fi
+              ;;
+          esac
+          if [ "$KSU_TYPE" != "default" ] && [ "${{ github.event.inputs.build_type || 'default' }}" != "default" ] && grep -q '^CONFIG_KALLSYMS_ALL=y' "$CFG"; then
+            echo "::warning::CONFIG_KALLSYMS_ALL masih =y di .config padahal jenis build meminta dimatikan (ada config lain yang men-select-nya)" | tee -a "$LOG_FILE"
+          fi
+          for sym in $KSU_SYMS; do
+            if ! grep -q "^${sym}=y" "$CFG"; then
+              echo "::warning::KSU '${KSU_TYPE}' dipakai tetapi ${sym} bukan =y di .config (simbol tidak ada di Kconfig atau dependensi tidak terpenuhi)" | tee -a "$LOG_FILE"
+            fi
+          done
 
           # --- Build utama ---
           make -j"$(nproc --all)" O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" Image dtbs 2>&1 | tee -a "$LOG_FILE"
@@ -856,7 +1258,7 @@ jobs:
 
       # ------------------------------------------------------------------
       # 12.5. PAKET .CONFIG
-      #       .config final (sesudah mode LTO diterapkan + olddefconfig)
+      #       .config final (hasil defconfig yang sudah memuat config LTO/KSU/nama kernel)
       #       dibungkus zip terpisah. Selalu dibuat apa pun pilihan
       #       artifact_scope-nya, dan tetap dibuat walau build gagal
       #       (berguna untuk debugging).
@@ -961,17 +1363,19 @@ jobs:
             echo "|---|---|"
             echo "| Device | chopin (Dimensity 1100) |"
             echo "| Kernel repo | \`${{ github.event.inputs.kernel_repo || 'https://github.com/kucingoranye/kernel_xiaomi_mt6893_419' }}\` |"
-            echo "| Kernel branch | \`${{ github.event.inputs.kernel_branch || 'cp-cfg' }}\` |"
+            echo "| Kernel branch | \`${{ github.event.inputs.kernel_branch || 'cp-test' }}\` |"
             echo "| Defconfig | \`${{ steps.build.outputs.defconfig }}\` |"
+            echo "| Nama kernel (LOCALVERSION) | \`${KERNEL_NAME_FINAL:-}\` |"
             echo "| Toolchain | \`${{ steps.build.outputs.toolchain }}\` |"
             echo "| Mode LTO | \`${{ steps.build.outputs.lto_mode }}\` |"
             echo "| Banner | \`${{ github.event.inputs.banner || 'rilis' }}\` |"
             echo "| Jenis build | \`${{ github.event.inputs.build_type || 'default' }}\` |"
-            echo "| Versi KSU | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.ksu_version || 'default')) || '-' }}\` |"
-            echo "| Hook type | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.hook_type || 'default')) || '-' }}\` |"
-            echo "| KSU manager | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.ksu_manager || 'default')) || '-' }}\` |"
-            echo "| Deteksi hook | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.hook_detect || 'default')) || '-' }}\` |"
-            echo "| NoMount | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.nomount || 'tidak')) || '-' }}\` |"
+            echo "| Curl KSU | \`${{ steps.ksu.outputs.curl_ksu }}\` |"
+            echo "| Versi KSU | \`${{ (steps.ksu.outputs.ksu_type != 'default' && (github.event.inputs.ksu_version || 'default')) || '-' }}\` |"
+            echo "| Hook type | \`${{ (steps.ksu.outputs.ksu_type != 'default' && (github.event.inputs.hook_type || 'default')) || '-' }}\` |"
+            echo "| KSU manager | \`${{ (steps.ksu.outputs.ksu_type != 'default' && (github.event.inputs.ksu_manager || 'default')) || '-' }}\` |"
+            echo "| Deteksi hook | \`${{ (steps.ksu.outputs.ksu_type != 'default' && (github.event.inputs.hook_detect || 'default')) || '-' }}\` |"
+            echo "| NoMount | \`${{ (steps.ksu.outputs.ksu_type != 'default' && (github.event.inputs.nomount || 'tidak')) || '-' }}\` |"
             echo "| Build host | \`${{ steps.build.outputs.build_host }}\` |"
             echo "| Build timestamp | \`${{ steps.build.outputs.build_timestamp }}\` |"
             echo "| Waktu kompilasi | **${{ steps.build.outputs.duration_min }} menit ${{ steps.build.outputs.duration_sec }} detik** |"
