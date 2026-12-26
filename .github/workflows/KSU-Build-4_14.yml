@@ -18,7 +18,15 @@ on:
         required: false
         default: 'chopin_defconfig'
       nama_kernel:
-        description: 'Nama kernel (isi CONFIG_LOCALVERSION), misal -Knight. Default -gc31e35278ea8'
+        description: 'Nama kernel (default = tidak mengubah defconfig, custom = pakai isian di bawah)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - custom
+      nama_kernel_custom:
+        description: 'CONFIG_LOCALVERSION (hanya berlaku jika Nama kernel = custom)'
         required: false
         default: '-gc31e35278ea8'
         type: string
@@ -37,7 +45,7 @@ on:
       lto_mode:
         description: 'Mode LTO (none/thin/full)'
         required: false
-        default: 'none'
+        default: 'thin'
         type: choice
         options:
           - none
@@ -57,7 +65,18 @@ on:
         type: boolean
         default: false
       build_type:
-        description: 'Jenis build'
+        description: 'Jenis build (config KSU ke defconfig + patch hook + setup KSU)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - bakasu
+          - sukisu
+          - kernelsu-next
+          - ksu-backslashxx
+      curl_ksu:
+        description: 'Curl setup KSU saja, tanpa patch/config (hanya berlaku jika Jenis build = default)'
         required: false
         default: 'default'
         type: choice
@@ -204,6 +223,31 @@ jobs:
 
     steps:
       # ------------------------------------------------------------------
+      # 0. TENTUKAN KSU YANG DIPAKAI
+      #    build_type selain default -> curl_ksu diabaikan, supaya setup.sh
+      #    tidak dijalankan dua kali.
+      # ------------------------------------------------------------------
+      - name: Tentukan KSU yang dipakai
+        id: ksu
+        run: |
+          BUILD_TYPE="${{ github.event.inputs.build_type || 'default' }}"
+          CURL_KSU="${{ github.event.inputs.curl_ksu || 'default' }}"
+
+          if [ "$BUILD_TYPE" != "default" ]; then
+            if [ "$CURL_KSU" != "default" ]; then
+              echo "::notice::curl_ksu=$CURL_KSU diabaikan karena build_type=$BUILD_TYPE"
+            fi
+            CURL_KSU="default"
+            KSU_TYPE="$BUILD_TYPE"
+          else
+            KSU_TYPE="$CURL_KSU"
+          fi
+
+          echo "build_type=$BUILD_TYPE | curl_ksu=$CURL_KSU | ksu_type=$KSU_TYPE"
+          echo "curl_ksu=$CURL_KSU" >> "$GITHUB_OUTPUT"
+          echo "ksu_type=$KSU_TYPE" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------
       # 1. CLONE SUMBER KERNEL
       #    Workflow ini terpisah dari repo kernel (ditaruh di repo build
       #    khusus), jadi repo & branch kernel dipilih lewat input
@@ -233,8 +277,9 @@ jobs:
       #      tanda "-" yang ditambahkan otomatis).
       # ------------------------------------------------------------------
       - name: Validasi nama kernel
+        if: ${{ github.event.inputs.nama_kernel == 'custom' }}
         env:
-          KERNEL_NAME: ${{ github.event.inputs.nama_kernel || '-gc31e35278ea8' }}
+          KERNEL_NAME: ${{ github.event.inputs.nama_kernel_custom || '-gc31e35278ea8' }}
         run: |
           if [[ ! "$KERNEL_NAME" =~ ^[A-Za-z0-9._+~@-]+$ ]]; then
             echo "::error::Nama kernel tidak valid: '$KERNEL_NAME'. Hanya boleh huruf, angka, titik, underscore, plus, tilde, @ dan minus (tanpa spasi atau tanda kutip)."
@@ -250,7 +295,7 @@ jobs:
       # ------------------------------------------------------------------
       - name: Setup swap tambahan
         run: |
-          LTO_MODE="${{ github.event.inputs.lto_mode || 'none' }}"
+          LTO_MODE="${{ github.event.inputs.lto_mode || 'thin' }}"
 
           if [ "$LTO_MODE" = "full" ]; then
             SWAP_SIZE="8G"
@@ -415,9 +460,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/.ccache
-          key: ccache-chopin414-${{ steps.tcver.outputs.toolchain }}-${{ github.event.inputs.lto_mode || 'none' }}-${{ github.event.inputs.defconfig || 'chopin_defconfig' }}-${{ github.run_id }}
+          key: ccache-chopin414-${{ steps.tcver.outputs.toolchain }}-${{ github.event.inputs.lto_mode || 'thin' }}-${{ github.event.inputs.defconfig || 'chopin_defconfig' }}-${{ github.run_id }}
           restore-keys: |
-            ccache-chopin414-${{ steps.tcver.outputs.toolchain }}-${{ github.event.inputs.lto_mode || 'none' }}-${{ github.event.inputs.defconfig || 'chopin_defconfig' }}-
+            ccache-chopin414-${{ steps.tcver.outputs.toolchain }}-${{ github.event.inputs.lto_mode || 'thin' }}-${{ github.event.inputs.defconfig || 'chopin_defconfig' }}-
 
       - name: Setup ccache
         run: |
@@ -788,75 +833,67 @@ jobs:
           echo "Konfigurasi Droidspaces sudah ditambahkan ke $DEFCONFIG"
 
       # ------------------------------------------------------------------
-      # 9.55. INTEGRASI KSU (opsional, hanya jika build_type bukan default)
-      #       Urutan mengikuti menu:
-      #         setup KSU (sesuai jenis build) -> versi KSU -> hook type
-      #         -> KSU manager -> deteksi hook
-      #         -> (lanjut ke step NoMount lalu Build kernel)
-      #       NoMount sengaja dipisah ke step sendiri (lihat 9.56).
-      #       Jenis build yang tersedia:
-      #         bakasu          -> setup.sh BakaSU
-      #         sukisu          -> setup.sh SukiSU (full clone builtin dari git.zako, fallback GitHub)
-      #         kernelsu-next   -> setup.sh KernelSU-Next (legacy)
-      #         ksu-backslashxx -> setup.sh backslashxx/KernelSU (master)
-      #       Jika build_type = default, step ini dilewati total dan
-      #       kernel dibuild apa adanya sesuai konfigurasi kernel.
-      #       File .patch (versi KSU, hook-type, multi-manager,
-      #       ksun-hook-detect) diunduh dari $PATCH_RAW_URL, hanya yang
-      #       dipilih di menu. Semua patch dijalankan dari root source
-      #       kernel (-p1) setelah setup KSU membuat folder KernelSU/ (atau KernelSU-Next/).
-      #       Output step ini ikut dicatat ke build.log supaya log tetap
-      #       ter-upload walaupun step ini yang gagal.
+      # 9.54. HELPER KSU (dipakai step "Integrasi KSU", "Curl KSU", dan
+      #       "Opsi tambahan KSU")
+      #         apply_defconfig_entries -> tulis config ke defconfig
+      #         apply_patch             -> unduh + terapkan patch (idempotent)
+      #         setup_ksu <jenis>       -> setup.sh + perbaikan untuk 4.14
       # ------------------------------------------------------------------
-      - name: Integrasi KSU
-        if: ${{ (github.event.inputs.build_type || 'default') != 'default' }}
-        working-directory: ${{ env.KERNEL_DIR }}
+      - name: Siapkan helper KSU
         run: |
-          set -euo pipefail
-
-          LOG_FILE="${{ github.workspace }}/build.log"
-          PATCH_DIR="${{ runner.temp }}/ksu-patches"
-          BUILD_TYPE="${{ github.event.inputs.build_type || 'default' }}"
-          KSU_VERSION="${{ github.event.inputs.ksu_version || 'default' }}"
-          HOOK_TYPE="${{ github.event.inputs.hook_type || 'default' }}"
-          KSU_MANAGER="${{ github.event.inputs.ksu_manager || 'default' }}"
-          HOOK_DETECT="${{ github.event.inputs.hook_detect || 'default' }}"
-          KPM="${{ github.event.inputs.kpm || 'default' }}"
-
+          cat << 'EOF' > "$RUNNER_TEMP/ksu_helpers.sh"
+          PATCH_DIR="$RUNNER_TEMP/ksu-patches"
           mkdir -p "$PATCH_DIR"
 
-          {
-            echo "=== KSU | build_type=$BUILD_TYPE | kpm=$KPM | ksu_version=$KSU_VERSION | hook_type=$HOOK_TYPE | ksu_manager=$KSU_MANAGER | hook_detect=$HOOK_DETECT ==="
+          # Pemakaian: apply_defconfig_entries <file> <entry>...
+          apply_defconfig_entries() {
+            local file="$1"; shift
+            local entry sym
+            if [ -n "$(tail -c1 "$file")" ]; then echo >> "$file"; fi
+            for entry in "$@"; do
+              if [[ "$entry" =~ ^#\ (CONFIG_[A-Za-z0-9_]+)\ is\ not\ set$ ]]; then
+                sym="${BASH_REMATCH[1]}"
+              else
+                sym="${entry%%=*}"
+              fi
+              sed -i -E "/^(# )?${sym}([= ].*)?$/d" "$file"
+              echo "$entry" >> "$file"
+              echo "Defconfig: $entry"
+            done
+          }
 
-            # Terapkan 1 patch (idempotent). Argumen boleh berupa path
-            # relatif di repo patch (misal "ksun/kbuild-ksun.patch"):
-            #   - sudah diterapkan -> lewati
-            #   - bisa diterapkan  -> terapkan
-            #   - selain itu       -> konflik, gagalkan build
-            apply_patch() {
-              local name="$1"
-              local file="$PATCH_DIR/${name//\//_}"
-              echo "Mengunduh patch: $PATCH_RAW_URL/$name"
-              if ! curl -fLSs "$PATCH_RAW_URL/$name" -o "$file"; then
-                echo "::error::Gagal mengunduh patch $name dari $PATCH_RAW_URL (pastikan file ada di repo patch)"
-                exit 1
-              fi
-              if patch -p1 -R --dry-run -s -f < "$file" >/dev/null 2>&1; then
-                echo "Sudah diterapkan, lewati: $name"
-                return 0
-              fi
-              if patch -p1 --dry-run -s -f < "$file" >/dev/null 2>&1; then
-                patch -p1 -s -f < "$file"
-                echo "Berhasil diterapkan: $name"
-                return 0
-              fi
-              echo "::error::Patch tidak bisa diterapkan (konflik / source berubah): $name"
-              patch -p1 --dry-run -f < "$file" || true
+          # Terapkan 1 patch (idempotent). Argumen boleh berupa path
+          # relatif di repo patch (misal "ksun/kbuild-ksun.patch"):
+          #   - sudah diterapkan -> lewati
+          #   - bisa diterapkan  -> terapkan
+          #   - selain itu       -> konflik, gagalkan build
+          apply_patch() {
+            local name="$1"
+            local file="$PATCH_DIR/${name//\//_}"
+            echo "Mengunduh patch: $PATCH_RAW_URL/$name"
+            if ! curl -fLSs "$PATCH_RAW_URL/$name" -o "$file"; then
+              echo "::error::Gagal mengunduh patch $name dari $PATCH_RAW_URL (pastikan file ada di repo patch)"
               exit 1
-            }
+            fi
+            if patch -p1 -R --dry-run -s -f < "$file" >/dev/null 2>&1; then
+              echo "Sudah diterapkan, lewati: $name"
+              return 0
+            fi
+            if patch -p1 --dry-run -s -f < "$file" >/dev/null 2>&1; then
+              patch -p1 -s -f < "$file"
+              echo "Berhasil diterapkan: $name"
+              return 0
+            fi
+            echo "::error::Patch tidak bisa diterapkan (konflik / source berubah): $name"
+            patch -p1 --dry-run -f < "$file" || true
+            exit 1
+          }
 
-            # 0) Setup KSU (dijalankan sebelum build, sebelum patch apa pun)
-            case "$BUILD_TYPE" in
+          setup_ksu() {
+            local type="$1"
+            local KPM="${KPM:-default}"
+
+            case "$type" in
               bakasu)
                 echo "--- Setup BakaSU ---"
                 curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash
@@ -994,29 +1031,126 @@ jobs:
                 echo "--- Setup KernelSU (backslashxx) ---"
                 curl -fLSs "https://raw.githubusercontent.com/backslashxx/KernelSU/refs/heads/master/kernel/setup.sh" | bash -s master
                 ;;
-              *) echo "::error::Jenis build tidak dikenali: $BUILD_TYPE"; exit 1 ;;
+              *) echo "::error::Jenis KSU tidak dikenali: $type"; exit 1 ;;
             esac
 
-            if [ "$KPM" = "tidak" ] && [ "$BUILD_TYPE" != "sukisu" ]; then
-              echo "Catatan: menu kpm hanya berlaku untuk jenis build sukisu, diabaikan untuk $BUILD_TYPE"
+            if [ "$KPM" = "tidak" ] && [ "$type" != "sukisu" ]; then
+              echo "Catatan: menu kpm hanya berlaku untuk sukisu, diabaikan untuk $type"
             fi
 
-            # Nama folder hasil setup berbeda per jenis build: KernelSU-Next
-            # membuat "KernelSU-Next/", sedangkan yang lain membuat "KernelSU/".
-            # (patch di ksun/*.patch memang menarget KernelSU-Next/kernel/...)
-            case "$BUILD_TYPE" in
+            case "$type" in
               kernelsu-next) KSU_DIR="KernelSU-Next" ;;
               *)             KSU_DIR="KernelSU" ;;
             esac
-
             if [ ! -d "$KSU_DIR" ]; then
-              echo "::error::Folder $KSU_DIR tidak ada setelah setup ($BUILD_TYPE) - patch tidak bisa diterapkan"
-              echo "Folder di root source kernel:"
+              echo "::error::Folder $KSU_DIR tidak ada setelah setup ($type)"
               ls -d -- */ 2>/dev/null || true
               exit 1
             fi
             echo "Folder KSU terdeteksi: $KSU_DIR"
+          }
+          EOF
 
+      # ------------------------------------------------------------------
+      # 9.55. INTEGRASI KSU (hanya jika build_type bukan default)
+      #       Urutan: (1) config ke defconfig yang dipilih, (2) patch hook,
+      #       (3) setup.sh.
+      #       Patch hook 4.14 saat ini baru ada untuk kernelsu-next. Untuk
+      #       jenis lain isi array KSU_PATCHES (path di $PATCH_RAW_URL);
+      #       selama kosong, hook harus sudah ada di source kernel.
+      # ------------------------------------------------------------------
+      - name: Integrasi KSU
+        if: ${{ (github.event.inputs.build_type || 'default') != 'default' }}
+        working-directory: ${{ env.KERNEL_DIR }}
+        env:
+          KPM: ${{ github.event.inputs.kpm || 'default' }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          BUILD_TYPE="${{ github.event.inputs.build_type || 'default' }}"
+          DEFCONFIG_FILE="arch/arm64/configs/${{ github.event.inputs.defconfig || 'chopin_defconfig' }}"
+
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/ksu_helpers.sh"
+
+          {
+            echo "=== KSU | build_type=$BUILD_TYPE | kpm=$KPM ==="
+
+            KSU_CONFIGS=("CONFIG_KSU=y" "# CONFIG_KALLSYMS_ALL is not set")
+            KSU_PATCHES=()
+            case "$BUILD_TYPE" in
+              bakasu)
+                KSU_CONFIGS+=("CONFIG_KSU_MANUAL_HOOK=y")
+                ;;
+              kernelsu-next)
+                KSU_CONFIGS+=("CONFIG_KSU_MANUAL_HOOK=y")
+                KSU_PATCHES=("ksun/manual-hook-ksun.patch")
+                ;;
+              sukisu|ksu-backslashxx) ;;
+              *) echo "::error::Jenis build tidak dikenali: $BUILD_TYPE"; exit 1 ;;
+            esac
+
+            if [ ! -f "$DEFCONFIG_FILE" ]; then
+              echo "::error::Defconfig tidak ditemukan: $DEFCONFIG_FILE"
+              exit 1
+            fi
+            apply_defconfig_entries "$DEFCONFIG_FILE" "${KSU_CONFIGS[@]}"
+
+            if [ "${#KSU_PATCHES[@]}" -eq 0 ]; then
+              echo "::warning::Belum ada patch hook 4.14 untuk $BUILD_TYPE, hook harus sudah ada di source kernel"
+            fi
+            for name in "${KSU_PATCHES[@]}"; do
+              apply_patch "$name"
+            done
+
+            setup_ksu "$BUILD_TYPE"
+            echo "Integrasi KSU selesai"
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
+      # 9.555. CURL KSU (hanya setup.sh, tanpa patch hook & defconfig)
+      #        Hook & config KSU dianggap sudah ada di source kernel.
+      # ------------------------------------------------------------------
+      - name: Curl KSU
+        if: ${{ steps.ksu.outputs.curl_ksu != 'default' }}
+        working-directory: ${{ env.KERNEL_DIR }}
+        env:
+          KPM: ${{ github.event.inputs.kpm || 'default' }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          CURL_KSU="${{ steps.ksu.outputs.curl_ksu }}"
+
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/ksu_helpers.sh"
+
+          {
+            echo "=== Curl KSU | $CURL_KSU | kpm=$KPM ==="
+            setup_ksu "$CURL_KSU"
+            echo "Curl KSU selesai"
+          } 2>&1 | tee -a "$LOG_FILE"
+
+      # ------------------------------------------------------------------
+      # 9.556. OPSI TAMBAHAN KSU (berlaku untuk Jenis build maupun Curl KSU)
+      # ------------------------------------------------------------------
+      - name: Opsi tambahan KSU
+        if: ${{ steps.ksu.outputs.ksu_type != 'default' }}
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          KSU_VERSION="${{ github.event.inputs.ksu_version || 'default' }}"
+          HOOK_TYPE="${{ github.event.inputs.hook_type || 'default' }}"
+          KSU_MANAGER="${{ github.event.inputs.ksu_manager || 'default' }}"
+          HOOK_DETECT="${{ github.event.inputs.hook_detect || 'default' }}"
+
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/ksu_helpers.sh"
+
+          {
             # a) Versi KSU
             case "$KSU_VERSION" in
               default)       echo "Versi KSU: default (tidak ada yang diubah)" ;;
@@ -1048,19 +1182,8 @@ jobs:
               ksun-for-bakasu) echo "Deteksi hook: KSUN for BakaSU"; apply_patch ksun-hook-detect.patch ;;
               *) echo "::error::Deteksi hook tidak dikenali: $HOOK_DETECT"; exit 1 ;;
             esac
-
-            echo "Integrasi KSU selesai - lanjut ke build kernel"
           } 2>&1 | tee -a "$LOG_FILE"
 
-      # ------------------------------------------------------------------
-      # 9.56. INTEGRASI NOMOUNT (opsional, berdiri sendiri)
-      #       NoMount adalah subsistem VFS di fs/nomount. setup.sh hanya
-      #       memasang symlink fs/nomount + satu baris di fs/Makefile dan
-      #       fs/Kconfig (CONFIG_NOMOUNT default y), tanpa menyentuh
-      #       KernelSU/BakaSU. Jadi step ini tidak bergantung pada pilihan
-      #       "Jenis build" (build_type=default pun tetap jalan).
-      #       Dijalankan setelah step KSU supaya urutannya sama seperti
-      #       sebelumnya (patch KSU dulu, NoMount sesudahnya).
       # ------------------------------------------------------------------
       - name: Integrasi NoMount
         if: ${{ (github.event.inputs.nomount || 'tidak') == 'iya' }}
@@ -1098,7 +1221,7 @@ jobs:
       - name: Build kernel
         id: build
         env:
-          KERNEL_NAME: ${{ github.event.inputs.nama_kernel || '-gc31e35278ea8' }}
+          KERNEL_NAME: ${{ github.event.inputs.nama_kernel == 'custom' && (github.event.inputs.nama_kernel_custom || '-gc31e35278ea8') || '' }}
         run: |
           START_TIME=$(date +%s)
 
@@ -1106,7 +1229,7 @@ jobs:
           mkdir -p "$OUT_DIR"
 
           DEFCONFIG="${{ github.event.inputs.defconfig || 'chopin_defconfig' }}"
-          LTO_MODE="${{ github.event.inputs.lto_mode || 'none' }}"
+          LTO_MODE="${{ github.event.inputs.lto_mode || 'thin' }}"
           TOOLCHAIN="${{ steps.tcver.outputs.toolchain }}"
 
           # --- Host & timestamp build (custom, default timezone UTC) ---
@@ -1200,10 +1323,11 @@ jobs:
           CFG="$OUT_DIR/.config"
 
           # --- Nama kernel: CONFIG_LOCALVERSION ---
-          # Selalu di-set eksplisit ke nilai menu "nama_kernel" (default
-          # -gc31e35278ea8), jadi hasilnya tidak bergantung pada nilai
-          # LOCALVERSION di defconfig. Diverifikasi lagi sesudah olddefconfig.
-          "$SC" --file "$CFG" --set-str LOCALVERSION "$KERNEL_NAME"
+          # custom  -> diset dari menu "nama_kernel_custom"
+          # default -> KERNEL_NAME kosong, nilai dari defconfig dibiarkan
+          if [ -n "$KERNEL_NAME" ]; then
+            "$SC" --file "$CFG" --set-str LOCALVERSION "$KERNEL_NAME"
+          fi
 
           # --- SUSFS otomatis mati kalau source kernel belum punya SUSFS ---
           # Kconfig KernelSU/SukiSU memberi KSU_SUSFS "default y". Di branch
@@ -1253,7 +1377,9 @@ jobs:
 
           echo "--- Nama kernel hasil akhir ---" | tee -a "$LOG_FILE"
           grep -E '^(# )?CONFIG_LOCALVERSION(_AUTO)?[= ]' "$CFG" | tee -a "$LOG_FILE" || true
-          if ! grep -qxF "CONFIG_LOCALVERSION=\"${KERNEL_NAME}\"" "$CFG"; then
+          if [ -z "$KERNEL_NAME" ]; then
+            KERNEL_NAME="$(sed -n 's/^CONFIG_LOCALVERSION="\(.*\)"$/\1/p' "$CFG")"
+          elif ! grep -qxF "CONFIG_LOCALVERSION=\"${KERNEL_NAME}\"" "$CFG"; then
             echo "::error::CONFIG_LOCALVERSION di .config tidak sama dengan nama kernel yang dipilih ('${KERNEL_NAME}'), cek log di atas" | tee -a "$LOG_FILE"
             exit 1
           fi
@@ -1514,11 +1640,12 @@ jobs:
             echo "| Droidspaces | ${{ github.event.inputs.droidspaces_enabled }} |"
             echo "| Banner | \`${{ github.event.inputs.banner || 'rilis' }}\` |"
             echo "| Jenis build | \`${{ github.event.inputs.build_type || 'default' }}\` |"
-            echo "| KPM | \`${{ ((github.event.inputs.build_type || 'default') == 'sukisu' && (github.event.inputs.kpm || 'default')) || '-' }}\` |"
-            echo "| Versi KSU | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.ksu_version || 'default')) || '-' }}\` |"
-            echo "| Hook type | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.hook_type || 'default')) || '-' }}\` |"
-            echo "| KSU manager | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.ksu_manager || 'default')) || '-' }}\` |"
-            echo "| Deteksi hook | \`${{ ((github.event.inputs.build_type || 'default') != 'default' && (github.event.inputs.hook_detect || 'default')) || '-' }}\` |"
+            echo "| Curl KSU | \`${{ steps.ksu.outputs.curl_ksu }}\` |"
+            echo "| KPM | \`${{ (steps.ksu.outputs.ksu_type == 'sukisu' && (github.event.inputs.kpm || 'default')) || '-' }}\` |"
+            echo "| Versi KSU | \`${{ (steps.ksu.outputs.ksu_type != 'default' && (github.event.inputs.ksu_version || 'default')) || '-' }}\` |"
+            echo "| Hook type | \`${{ (steps.ksu.outputs.ksu_type != 'default' && (github.event.inputs.hook_type || 'default')) || '-' }}\` |"
+            echo "| KSU manager | \`${{ (steps.ksu.outputs.ksu_type != 'default' && (github.event.inputs.ksu_manager || 'default')) || '-' }}\` |"
+            echo "| Deteksi hook | \`${{ (steps.ksu.outputs.ksu_type != 'default' && (github.event.inputs.hook_detect || 'default')) || '-' }}\` |"
             echo "| NoMount | \`${{ github.event.inputs.nomount || 'tidak' }}\` |"
             echo "| Build host | \`${{ steps.build.outputs.build_host }}\` |"
             echo "| Build timestamp | \`${{ steps.build.outputs.build_timestamp }}\` |"
