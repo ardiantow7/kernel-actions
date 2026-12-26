@@ -1,4 +1,4 @@
-name: Script Build Kernel 4.14 Chopin
+name: Menu KSU Build Kernel 4.14 Chopin
 
 on:
   workflow_dispatch:
@@ -1201,6 +1201,47 @@ jobs:
 
       # ------------------------------------------------------------------
       # 9.6. SIAPKAN NAMA ARTIFACT
+      # ------------------------------------------------------------------
+      # 9.57. BACKPORT SOURCE UNTUK KSU-NEXT (harus sebelum compile)
+      #       drivers/kernelsu/Kbuild menambal source kernel (path_umount,
+      #       seccomp filter_count, dll) saat Kbuild dibaca. Pada make -j,
+      #       fs/ dan kernel/ sudah ter-compile duluan sehingga link gagal
+      #       "undefined symbol: path_umount". Di sini Kbuild dibaca lebih
+      #       dulu supaya semua tambalan terpasang sebelum build.
+      # ------------------------------------------------------------------
+      - name: Backport source untuk KSU-Next
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+          KBUILD="drivers/kernelsu/Kbuild"
+
+          if [ ! -f "$KBUILD" ] || ! grep -q 'KSU_NEXT:' "$KBUILD"; then
+            echo "Bukan KSU-Next (atau tidak ada KSU), dilewati" | tee -a "$LOG_FILE"
+            exit 0
+          fi
+
+          if grep -q 'ksu_handle_sys_reboot' kernel/reboot.c; then
+            HOOK_CFG="CONFIG_KSU_MANUAL_HOOK=y"
+          else
+            HOOK_CFG="CONFIG_KSU_KPROBES_HOOK=y"
+          fi
+
+          {
+            echo "=== Backport source KSU-Next ==="
+            make --no-print-directory -f "$KBUILD" \
+              srctree="$PWD" objtree="$PWD" src=drivers/kernelsu obj=drivers/kernelsu \
+              CONFIG_KSU=y "$HOOK_CFG" \
+              --eval='ksu_backport: ; @true' ksu_backport
+
+            if ! grep -q '^int path_umount' fs/namespace.c; then
+              echo "::error::path_umount belum ada di fs/namespace.c, backport gagal"
+              exit 1
+            fi
+            echo "Backport source KSU-Next selesai"
+          } 2>&1 | tee -a "$LOG_FILE"
+
       # ------------------------------------------------------------------
       - name: Siapkan nama artifact
         id: meta
