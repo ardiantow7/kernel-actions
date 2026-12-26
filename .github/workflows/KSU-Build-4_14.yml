@@ -961,6 +961,34 @@ jobs:
               kernelsu-next)
                 echo "--- Setup KernelSU-Next ---"
                 curl -fLSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+
+                # Fix kernel 4.14 untuk driver KernelSU-Next (branch legacy), yang
+                # selalu di-clone ulang tiap build. Idempotent. Fix a) menggagalkan build
+                # jika tidak bisa dipasang; fix b) hanya memberi peringatan.
+                # a) uid_policy.c memakai __poll_t (baru ada di kernel >= 4.16).
+                #    infra/event_queue.h sudah punya typedef ber-guard versi.
+                UIDPOL="KernelSU-Next/kernel/policy/uid_policy.c"
+                if [ -f "$UIDPOL" ] && grep -q '__poll_t' "$UIDPOL"; then
+                  if ! grep -qE 'infra/event_queue\.h|typedef .* __poll_t' "$UIDPOL"; then
+                    sed -i '/^#include "policy\/allowlist.h"/i #include "infra/event_queue.h"' "$UIDPOL"
+                  fi
+                  if ! grep -qE 'infra/event_queue\.h|typedef .* __poll_t' "$UIDPOL"; then
+                    echo "::error::Fix __poll_t gagal dipasang di $UIDPOL (source upstream berubah)"
+                    exit 1
+                  fi
+                  echo "Fix __poll_t terpasang: $UIDPOL"
+                fi
+
+                # b) Manual hook mengirim struct user_arg_ptr, bukan array argv
+                #    kernel, jadi jangan dibaca sebagai argv oleh sulog.
+                SUCOMPAT="KernelSU-Next/kernel/feature/sucompat.c"
+                OLD_ARGV='const char \*const \*sucompat_argv = (const char \*const \*)__never_use_argv;'
+                if grep -q "$OLD_ARGV" "$SUCOMPAT"; then
+                  sed -i "s/$OLD_ARGV/static const char *const sucompat_argv[] = { SU_PATH, NULL };/" "$SUCOMPAT"
+                  echo "Fix sucompat_argv terpasang: $SUCOMPAT"
+                elif ! grep -q 'static const char \*const sucompat_argv' "$SUCOMPAT"; then
+                  echo "::warning::Baris sucompat_argv tidak ditemukan, fix dilewati (cek $SUCOMPAT)"
+                fi
                 ;;
               ksu-backslashxx)
                 echo "--- Setup KernelSU (backslashxx) ---"
