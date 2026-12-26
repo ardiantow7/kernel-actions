@@ -1,4 +1,4 @@
-name: Menu KSU Build Kernel 4.14 Chopin
+name: Script Build Kernel 4.14 Chopin
 
 on:
   workflow_dispatch:
