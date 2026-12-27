@@ -1182,8 +1182,10 @@ jobs:
           done
 
           # --- Build utama ---
-          make -j"$(nproc --all)" O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" Image dtbs 2>&1 | tee -a "$LOG_FILE"
+          make -j"$(nproc --all)" O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" LOCALVERSION= Image dtbs 2>&1 | tee -a "$LOG_FILE"
           BUILD_EXIT=${PIPESTATUS[0]}
+
+          [ -f "$OUT_DIR/include/config/kernel.release" ] && echo "kernel.release: $(cat "$OUT_DIR/include/config/kernel.release")" | tee -a "$LOG_FILE"
 
           ccache -s | tee -a "$LOG_FILE"
 
