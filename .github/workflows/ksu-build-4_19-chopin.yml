@@ -61,7 +61,7 @@ on:
           - bakasu
           - sukisu
           - kernelsu-next
-          - ksu-backslashxx
+          - ksu
           - finasu
       curl_ksu:
         description: 'Curl setup KSU saja, tanpa patch/config (hanya berlaku jika Jenis build = default)'
@@ -73,7 +73,7 @@ on:
           - bakasu
           - sukisu
           - kernelsu-next
-          - ksu-backslashxx
+          - ksu
           - finasu
       ksu_version:
         description: 'Versi KSU'
@@ -662,9 +662,9 @@ jobs:
                 curl -fLSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
                 dir="KernelSU-Next"
                 ;;
-              ksu-backslashxx)
-                echo "--- Setup KernelSU (backslashxx) ---"
-                curl -fLSs "https://raw.githubusercontent.com/backslashxx/KernelSU/refs/heads/master/kernel/setup.sh" | bash -s master
+              ksu)
+                echo "--- Setup KernelSU (MasMasBertelur) ---"
+                curl -fLSs "https://raw.githubusercontent.com/MasMasBertelur/KernelSU/refs/heads/main/kernel/setup.sh" | bash -s main
                 dir="KernelSU"
                 ;;
               finasu)
@@ -832,9 +832,11 @@ jobs:
       #         kernelsu-next   -> config : CONFIG_KSU=y, # CONFIG_KALLSYMS_ALL is not set
       #                            patch  : ksun-hook/manual-hook-ksun-4.19.patch
       #                            setup  : KernelSU-Next legacy (folder KernelSU-Next/)
-      #         ksu-backslashxx -> config : CONFIG_KSU=y, # CONFIG_KALLSYMS_ALL is not set
-      #                            patch  : (belum ada patch hook di kernel_patches)
-      #                            setup  : backslashxx/KernelSU master (folder KernelSU/)
+      #         ksu             -> config : CONFIG_KSU=y,
+      #                                     # CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set,
+      #                                     CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y
+      #                            patch  : tidak ada
+      #                            setup  : MasMasBertelur/KernelSU main (folder KernelSU/)
       #         finasu          -> config : CONFIG_KSU=y, hook tracepoint, KPROBES,
       #                                     KALLSYMS_ALL=y, EXT4_FS, FTRACE_SYSCALLS, TMPFS
       #                            patch  : tidak ada
@@ -897,10 +899,11 @@ jobs:
                   "ksun-hook/manual-hook-ksun-4.19.patch"
                 )
                 ;;
-              ksu-backslashxx)
+              ksu)
                 KSU_CONFIGS=(
                   "CONFIG_KSU=y"
-                  "# CONFIG_KALLSYMS_ALL is not set"
+                  "# CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set"
+                  "CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y"
                 )
                 KSU_PATCHES=()
                 ;;
@@ -1222,7 +1225,7 @@ jobs:
               if [ "$KSU_TYPE" != "default" ]; then KSU_SYMS="CONFIG_KSU"; fi
               ;;
           esac
-          if [ "$KSU_TYPE" != "default" ] && [ "${{ github.event.inputs.build_type || 'default' }}" != "default" ] && [ "$KSU_TYPE" != "finasu" ] && grep -q '^CONFIG_KALLSYMS_ALL=y' "$CFG"; then
+          if [ "$KSU_TYPE" != "default" ] && [ "${{ github.event.inputs.build_type || 'default' }}" != "default" ] && [ "$KSU_TYPE" != "finasu" ] && [ "$KSU_TYPE" != "ksu" ] && grep -q '^CONFIG_KALLSYMS_ALL=y' "$CFG"; then
             echo "::warning::CONFIG_KALLSYMS_ALL masih =y di .config padahal jenis build meminta dimatikan (ada config lain yang men-select-nya)" | tee -a "$LOG_FILE"
           fi
           for sym in $KSU_SYMS; do
