@@ -62,6 +62,7 @@ on:
           - sukisu
           - kernelsu-next
           - ksu-backslashxx
+          - finasu
       curl_ksu:
         description: 'Curl setup KSU saja, tanpa patch/config (hanya berlaku jika Jenis build = default)'
         required: false
@@ -73,6 +74,7 @@ on:
           - sukisu
           - kernelsu-next
           - ksu-backslashxx
+          - finasu
       ksu_version:
         description: 'Versi KSU'
         required: false
@@ -157,6 +159,10 @@ env:
   OUT_DIR: ${{ github.workspace }}/kernel/out
 
   ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3
+
+  # FinaSU (curl_ksu = finasu): tag/branch/commit yang dipakai. Dipin ke tag
+  # rilis supaya hasil build konsisten; ganti ke "dev" untuk versi terbaru.
+  FINASU_REF: v2.3.0
 
   # Sumber file patch (kbuild, hook-type, multi-manager, ksun-hook-detect,
   # termasuk subfolder ksun/ dan sukisu/) - diunduh langsung dari repo ini
@@ -661,6 +667,11 @@ jobs:
                 curl -fLSs "https://raw.githubusercontent.com/backslashxx/KernelSU/refs/heads/master/kernel/setup.sh" | bash -s master
                 dir="KernelSU"
                 ;;
+              finasu)
+                echo "--- Setup FinaSU ($FINASU_REF) ---"
+                curl -fLSs "https://raw.githubusercontent.com/LyraVoid/FinaSU/${FINASU_REF}/kernel/setup.sh" | sh -s "$FINASU_REF"
+                dir="FinaSU"
+                ;;
               *)
                 echo "::error::Jenis KSU tidak dikenali: $type"
                 exit 1
@@ -824,6 +835,10 @@ jobs:
       #         ksu-backslashxx -> config : CONFIG_KSU=y, # CONFIG_KALLSYMS_ALL is not set
       #                            patch  : (belum ada patch hook di kernel_patches)
       #                            setup  : backslashxx/KernelSU master (folder KernelSU/)
+      #         finasu          -> config : CONFIG_KSU=y, hook tracepoint, KPROBES,
+      #                                     KALLSYMS_ALL=y, EXT4_FS, FTRACE_SYSCALLS, TMPFS
+      #                            patch  : tidak ada
+      #                            setup  : FinaSU (folder FinaSU/)
       #       Daftar config/patch tiap jenis ada di array KSU_CONFIGS dan
       #       KSU_PATCHES di bawah (path relatif terhadap $HOOK_PATCH_RAW_URL).
       #       Opsi tambahan (versi KSU, hook type, manager, deteksi hook,
@@ -886,6 +901,20 @@ jobs:
                 KSU_CONFIGS=(
                   "CONFIG_KSU=y"
                   "# CONFIG_KALLSYMS_ALL is not set"
+                )
+                KSU_PATCHES=()
+                ;;
+              finasu)
+                # Hook tracepoint: tanpa patch manual. KALLSYMS_ALL wajib =y.
+                KSU_CONFIGS=(
+                  "CONFIG_KSU=y"
+                  "CONFIG_KSU_HOOK_TRACEPOINT=y"
+                  "CONFIG_KPROBES=y"
+                  "CONFIG_KALLSYMS_ALL=y"
+                  "CONFIG_EXT4_FS=y"
+                  "CONFIG_FTRACE=y"
+                  "CONFIG_FTRACE_SYSCALLS=y"
+                  "CONFIG_TMPFS=y"
                 )
                 KSU_PATCHES=()
                 ;;
@@ -981,6 +1010,7 @@ jobs:
             # (patch di ksun/*.patch memang menarget KernelSU-Next/kernel/...)
             case "$KSU_TYPE" in
               kernelsu-next) KSU_DIR="KernelSU-Next" ;;
+              finasu)        KSU_DIR="FinaSU" ;;
               *)             KSU_DIR="KernelSU" ;;
             esac
 
@@ -991,6 +1021,12 @@ jobs:
               exit 1
             fi
             echo "Folder KSU terdeteksi: $KSU_DIR"
+
+            # Patch opsi di bawah dibuat untuk KernelSU/KernelSU-Next, bukan FinaSU
+            if [ "$KSU_TYPE" = "finasu" ] && [ "$KSU_VERSION$HOOK_TYPE$KSU_MANAGER$HOOK_DETECT" != "defaultdefaultdefaultdefault" ]; then
+              echo "::error::FinaSU: versi KSU, jenis hook, KSU manager, dan deteksi hook harus 'default'"
+              exit 1
+            fi
 
             # a) Versi KSU
             case "$KSU_VERSION" in
@@ -1135,6 +1171,20 @@ jobs:
           # --- Generate defconfig ---
           make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" "$DEFCONFIG" 2>&1 | tee -a "$LOG_FILE"
 
+          # --- FinaSU: header UAPI wajib ada sebelum driver dikompilasi ---
+          # Kernel 4.19 tidak punya CONFIG_HEADERS_INSTALL, jadi dipasang manual
+          # ke $OUT_DIR/usr/include (dibutuhkan untuk preinit).
+          # Hanya untuk jenis build finasu (curl_ksu = finasu tidak menambah apa pun).
+          if [ "${{ github.event.inputs.build_type || 'default' }}" = "finasu" ]; then
+            if ! grep -q '^CONFIG_KSU=y' "$OUT_DIR/.config"; then
+              echo "::error::FinaSU dipilih tetapi CONFIG_KSU bukan =y (cek CONFIG_KPROBES dan CONFIG_EXT4_FS)" | tee -a "$LOG_FILE"
+              exit 1
+            fi
+            make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" headers_install 2>&1 | tee -a "$LOG_FILE"
+            [ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
+            TOOLCHAIN_ARGS+=(KSU_REQUIRE_PREINIT=1)
+          fi
+
           # --- Cek hasil config di .config ---
           # Config LTO (thin/full) dan KSU sudah ditulis ke defconfig oleh
           # step sebelumnya, jadi .config hasil defconfig di atas sudah
@@ -1172,7 +1222,7 @@ jobs:
               if [ "$KSU_TYPE" != "default" ]; then KSU_SYMS="CONFIG_KSU"; fi
               ;;
           esac
-          if [ "$KSU_TYPE" != "default" ] && [ "${{ github.event.inputs.build_type || 'default' }}" != "default" ] && grep -q '^CONFIG_KALLSYMS_ALL=y' "$CFG"; then
+          if [ "$KSU_TYPE" != "default" ] && [ "${{ github.event.inputs.build_type || 'default' }}" != "default" ] && [ "$KSU_TYPE" != "finasu" ] && grep -q '^CONFIG_KALLSYMS_ALL=y' "$CFG"; then
             echo "::warning::CONFIG_KALLSYMS_ALL masih =y di .config padahal jenis build meminta dimatikan (ada config lain yang men-select-nya)" | tee -a "$LOG_FILE"
           fi
           for sym in $KSU_SYMS; do
